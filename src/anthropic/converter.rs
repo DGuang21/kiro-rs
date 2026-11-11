@@ -2131,70 +2131,6 @@ fn system_message_text(content: &serde_json::Value) -> String {
     }
 }
 
-/// 上游模型是否把已结束回合的 thinking 留在上下文里。
-///
-/// 按 Anthropic 文档（extended thinking 的 "thinking block caching behavior" 一节）：
-/// Opus 4.5 及以后的模型默认保留之前所有 thinking；更早的模型在出现非 tool_result 的
-/// user 内容后忽略之前的 thinking。Sonnet 4.5、Haiku 4.5 早于 Opus 4.5，按旧规则；
-/// Sonnet 4.6 及以后、5 系按新规则。非 Claude 模型（GPT 等）按旧规则：推理内容只在
-/// 本回合的工具循环里有用。
-fn model_keeps_prior_thinking(model_id: &str) -> bool {
-    let id = model_id.trim().to_ascii_lowercase();
-    let Some(rest) = id.strip_prefix("claude-") else {
-        return false;
-    };
-    let (family, version) = rest.split_once('-').unwrap_or((rest, ""));
-    let mut numbers = version
-        .split(['.', '-'])
-        .map_while(|part| part.parse::<u32>().ok());
-    let major = numbers.next();
-    let minor = numbers.next().unwrap_or(0);
-    // claude-3-7-sonnet、claude-5 这类以代数开头的 id
-    if let Ok(generation) = family.parse::<u32>() {
-        return generation >= 5;
-    }
-    match (family, major) {
-        ("opus", Some(m)) => (m, minor) >= (4, 5),
-        ("sonnet", Some(m)) => (m, minor) >= (4, 6),
-        ("haiku", Some(m)) => m >= 5,
-        // fable / mythos 等 5 系以后的新家族
-        (_, Some(m)) => m >= 5,
-        (_, None) => false,
-    }
-}
-
-/// 已结束回合里的 assistant 消息条数。
-///
-/// 回合在最后一条带非 tool_result 内容的 user 消息处开始；它之前的 assistant 消息都属于
-/// 已结束的回合，之后的属于还在工具循环里的当前回合。按原始消息计算（system 消息不算
-/// user 消息），规范化和合并不改变 assistant 消息的先后序号。
-fn finished_assistant_turns(messages: &[super::types::Message]) -> usize {
-    let starts_turn = |m: &super::types::Message| {
-        m.role == "user"
-            && match &m.content {
-                serde_json::Value::String(s) => !s.trim().is_empty(),
-                serde_json::Value::Array(blocks) => blocks.iter().any(|b| {
-                    match b.get("type").and_then(|v| v.as_str()) {
-                        Some("tool_result") => false,
-                        Some("text") => b
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|t| !t.trim().is_empty()),
-                        _ => true,
-                    }
-                }),
-                _ => false,
-            }
-    };
-    match messages.iter().rposition(starts_turn) {
-        Some(boundary) => messages[..boundary]
-            .iter()
-            .filter(|m| m.role == "assistant")
-            .count(),
-        None => 0,
-    }
-}
-
 /// 构建历史消息
 ///
 /// # Arguments
@@ -2259,16 +2195,6 @@ fn build_history(
     // 经过 prefill 预处理后，messages 末尾必定是 user，故直接截掉最后一条即可
     let history_end_index = messages.len().saturating_sub(1);
 
-    // 已结束回合的 thinking 是否回放按模型区分（见 model_keeps_prior_thinking）：
-    // 不保留的模型，序号小于 finished_turns 的 assistant 消息丢掉 thinking。
-    let finished_turns = if model_keeps_prior_thinking(model_id) {
-        0
-    } else {
-        finished_assistant_turns(&req.messages)
-    };
-    let mut assistant_ordinal = 0usize;
-    let mut buffer_keeps_thinking = true;
-
     // 收集并配对消息
     let mut user_buffer: Vec<&super::types::Message> = Vec::new();
     let mut assistant_buffer: Vec<&super::types::Message> = Vec::new();
@@ -2284,7 +2210,6 @@ fn build_history(
                     tool_name_map,
                     mode,
                     purpose,
-                    buffer_keeps_thinking,
                 )?;
                 history.push(Message::Assistant(merged));
                 assistant_buffer.clear();
@@ -2297,11 +2222,6 @@ fn build_history(
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
-            // 连续多条 assistant 之间没有 user，必然在同一个回合里，按第一条判定
-            if assistant_buffer.is_empty() {
-                buffer_keeps_thinking = assistant_ordinal >= finished_turns;
-            }
-            assistant_ordinal += 1;
             // 累积 assistant 消息（支持连续多条）
             assistant_buffer.push(msg);
         }
@@ -2314,7 +2234,6 @@ fn build_history(
             tool_name_map,
             mode,
             purpose,
-            buffer_keeps_thinking,
         )?;
         history.push(Message::Assistant(merged));
     }
@@ -2375,19 +2294,16 @@ fn merge_user_messages(
 
 /// 转换 assistant 消息
 ///
-/// Kiro 历史 assistant 消息只有正文和 toolUses，没有放 thinking 的字段，
-/// 保留的 thinking 只能写成正文里的 <thinking> 标签。每段 thinking 单独成一段，
-/// 和正文按原来的先后顺序排列，段与段之间空一行。
-/// `keep_thinking` 为 false（已结束回合、模型不保留旧 thinking）时丢掉 thinking；
-/// redacted_thinking 是加密内容，Kiro 无法回放，一律丢掉。
+/// Kiro 历史只有正文和 toolUses，无法原样携带 Anthropic 的 thinking 块及签名。
+/// 所有历史 thinking / redacted_thinking 块都丢弃，避免将推理内容降格为普通正文。
+/// 当前请求的思考配置与响应中的 thinking 仍由各自的请求/响应路径处理。
 fn convert_assistant_message(
     msg: &super::types::Message,
     tool_name_map: &mut HashMap<String, String>,
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
-    keep_thinking: bool,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
-    // 按原顺序排列的段落：<thinking>…</thinking> 或一段正文
+    // 按原顺序保留普通正文，不把 thinking 序列化为正文标签。
     let mut segments: Vec<String> = Vec::new();
     // 连续的 text 块直接拼接（引用等会把一段话拆成多个 text 块）
     let mut text_run = String::new();
@@ -2404,17 +2320,10 @@ fn convert_assistant_message(
                 if let Ok(block) = serde_json::from_value::<ContentBlock>(item.clone()) {
                     match block.block_type.as_str() {
                         "thinking" => {
-                            let Some(thinking) = block.thinking.filter(|t| !t.is_empty()) else {
-                                continue;
-                            };
                             if !text_run.is_empty() {
                                 segments.push(std::mem::take(&mut text_run));
                             }
-                            if keep_thinking {
-                                segments.push(format!("<thinking>{thinking}</thinking>"));
-                            } else {
-                                dropped_thinking += 1;
-                            }
+                            dropped_thinking += 1;
                         }
                         "redacted_thinking" => {
                             if !text_run.is_empty() {
@@ -2468,7 +2377,7 @@ fn convert_assistant_message(
     if dropped_thinking > 0 {
         tracing::debug!(
             count = dropped_thinking,
-            "丢弃已结束回合的 thinking：该模型不保留旧回合 thinking"
+            "丢弃历史 thinking：Kiro 无原生历史思考字段，不回放到正文"
         );
     }
 
@@ -2498,11 +2407,10 @@ fn merge_assistant_messages(
     tool_name_map: &mut HashMap<String, String>,
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
-    keep_thinking: bool,
 ) -> Result<HistoryAssistantMessage, ConversionError> {
     assert!(!messages.is_empty());
     if messages.len() == 1 {
-        return convert_assistant_message(messages[0], tool_name_map, mode, purpose, keep_thinking);
+        return convert_assistant_message(messages[0], tool_name_map, mode, purpose);
     }
 
     let mut all_tool_uses: Vec<ToolUseEntry> = Vec::new();
@@ -2510,7 +2418,7 @@ fn merge_assistant_messages(
 
     for msg in messages {
         let converted =
-            convert_assistant_message(msg, tool_name_map, mode, purpose, keep_thinking)?;
+            convert_assistant_message(msg, tool_name_map, mode, purpose)?;
         let am = converted.assistant_response_message;
         if !am.content.trim().is_empty() {
             content_parts.push(am.content);
@@ -2520,7 +2428,7 @@ fn merge_assistant_messages(
         }
     }
 
-    let content = if content_parts.is_empty() && !all_tool_uses.is_empty() {
+    let content = if content_parts.is_empty() {
         " ".to_string()
     } else {
         content_parts.join("\n\n")
@@ -3597,7 +3505,6 @@ mod tests {
                 &mut map,
                 ToolCompatibilityMode::ClaudeCode,
                 ConversionPurpose::Generate,
-                true,
             )
             .unwrap_or_else(|e| panic!("pages={pages} 的历史 Read 应能转换: {e}"));
 
@@ -4217,7 +4124,6 @@ mod tests {
             &mut HashMap::new(),
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
-            true,
         )
         .expect("应该成功转换");
 
@@ -4259,7 +4165,6 @@ mod tests {
             &mut HashMap::new(),
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
-            true,
         )
         .expect("应该成功转换");
 
@@ -4384,12 +4289,13 @@ mod tests {
             &mut HashMap::new(),
             ToolCompatibilityMode::Raw,
             ConversionPurpose::Generate,
-            true,
         )
         .expect("合并应成功");
 
         let content = &result.assistant_response_message.content;
-        assert!(content.contains("<thinking>"), "应包含 thinking 标签");
+        assert!(!content.contains("<thinking>"), "历史思考不应回放到正文");
+        assert!(!content.contains("Let me think about this"));
+        assert!(!content.contains("I should read the file"));
         assert!(content.contains("Let me read that file"), "应包含第二条消息的 text 内容");
 
         let tool_uses = result.assistant_response_message.tool_uses.expect("应有 tool_uses");
@@ -4629,7 +4535,7 @@ mod tests {
         }
 
         #[test]
-        fn fixreq_m1_older_model_drops_finished_turn_thinking_only() {
+        fn fixreq_m1_older_model_drops_all_history_thinking() {
             let r = convert(json!({
                 "model": "claude-sonnet-4.5",
                 "max_tokens": 1024,
@@ -4659,8 +4565,8 @@ mod tests {
             assert!(assistants.iter().any(|c| c == "first task done"));
             assert_eq!(
                 assistants.last().map(String::as_str),
-                Some("<thinking>CURRENT_LOOP_PLAN_32</thinking>"),
-                "thinking of the turn still in the tool loop must be kept"
+                Some(" "),
+                "current tool-loop thinking is also omitted; tool calls keep a content placeholder"
             );
         }
 
@@ -4692,7 +4598,7 @@ mod tests {
         }
 
         #[test]
-        fn fixreq_m1_newer_model_keeps_thinking_in_order_with_separators() {
+        fn fixreq_m1_newer_model_keeps_text_order_without_history_thinking() {
             let r = convert(json!({
                 "model": "claude-opus-5.5",
                 "max_tokens": 1024,
@@ -4720,13 +4626,13 @@ mod tests {
             }));
             let assistants = assistant_contents(&r);
             assert!(
-                assistants.iter().any(|c| c == "<thinking>OLD_TURN_PLAN_35</thinking>\n\nfirst done"),
-                "Opus 4.5+ keeps prior-turn thinking by default; got {assistants:?}"
+                assistants.iter().any(|c| c == "first done"),
+                "ordinary text from prior turns is preserved; got {assistants:?}"
             );
             assert_eq!(
                 assistants.last().map(String::as_str),
-                Some("<thinking>T1</thinking>\n\nX\n\n<thinking>T2</thinking>\n\nY"),
-                "interleaved thinking and text must keep their order and be separated"
+                Some("X\n\nY"),
+                "ordinary text keeps its order after thinking blocks are omitted"
             );
             let body = serde_json::to_string(&r.conversation_state).unwrap();
             assert!(!body.contains("REDACTED_SECRET_36"));
@@ -5293,3 +5199,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "converter_history_thinking_tests.rs"]
+mod history_thinking_tests;

@@ -31,6 +31,8 @@ use serde_json::json;
 
 #[path = "chat_stream_gateway_tests.rs"]
 mod chat_stream_tests;
+#[path = "history_thinking_gateway_tests.rs"]
+mod history_thinking_tests;
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
