@@ -647,6 +647,20 @@ pub async fn set_api_domain(
     }
 }
 
+pub async fn get_native_reasoning_history(State(state): State<AdminState>) -> impl IntoResponse {
+    Json(state.service.get_native_reasoning_history())
+}
+
+pub async fn set_native_reasoning_history(
+    State(state): State<AdminState>,
+    Json(payload): Json<super::types::NativeReasoningHistoryConfig>,
+) -> impl IntoResponse {
+    match state.service.set_native_reasoning_history(payload) {
+        Ok(response) => Json(response).into_response(),
+        Err(error) => (error.status_code(), Json(error.into_response())).into_response(),
+    }
+}
+
 pub async fn get_tool_compatibility_mode(State(state): State<AdminState>) -> impl IntoResponse {
     Json(state.service.get_tool_compatibility_mode())
 }

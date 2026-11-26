@@ -950,3 +950,13 @@ export async function pollIdcRelogin(
   )
   return data
 }
+
+export interface NativeReasoningHistoryConfig { enabled: boolean }
+export async function getNativeReasoningHistory(): Promise<NativeReasoningHistoryConfig> {
+  const { data } = await api.get<NativeReasoningHistoryConfig>('/config/native-reasoning-history')
+  return data
+}
+export async function setNativeReasoningHistory(enabled: boolean): Promise<NativeReasoningHistoryConfig> {
+  const { data } = await api.put<NativeReasoningHistoryConfig>('/config/native-reasoning-history', { enabled })
+  return data
+}

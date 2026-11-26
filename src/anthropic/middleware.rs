@@ -42,6 +42,7 @@ pub struct AppState {
     pub extract_thinking: bool,
     /// 工具兼容模式（ClaudeCode 内置工具名/入参双向适配 / Raw 透传）
     pub tool_compatibility_mode: crate::model::config::ToolCompatibilityMode,
+    pub native_reasoning_history_enabled: bool,
     /// 客户端 Key 管理器（可选，未启用 Admin 时为 None）
     pub client_keys: Option<SharedClientKeyManager>,
     /// 用量日志记录器
@@ -60,6 +61,8 @@ impl AppState {
     pub fn snapshot_tool_compatibility_mode(mut self) -> Self {
         if let Some(provider) = &self.kiro_provider {
             self.tool_compatibility_mode = provider.token_manager().tool_compatibility_mode();
+            self.native_reasoning_history_enabled =
+                provider.token_manager().native_reasoning_history_enabled();
         }
         self
     }
@@ -74,6 +77,7 @@ impl AppState {
             kiro_provider: None,
             extract_thinking,
             tool_compatibility_mode,
+            native_reasoning_history_enabled: false,
             client_keys: None,
             usage_recorder: None,
             usage_aggregator: None,

@@ -33,7 +33,7 @@ use std::time::Duration;
 use tokio::time::interval;
 use uuid::Uuid;
 
-use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
+use super::converter::{ConversionError, convert_request_with_history_reasoning, get_context_window_size};
 use super::middleware::{AppState, KeyContext};
 use super::stream::{SseEvent, StreamContext};
 use super::structured_rewrite::{
@@ -1035,6 +1035,7 @@ pub async fn post_messages(
             payload_stream,
             key_ctx.group.clone(),
             state.tool_compatibility_mode,
+            state.native_reasoning_history_enabled,
             state.cache_meter.clone(),
             key_ctx.key_id,
             state.custom_headers.clone(),
@@ -1046,7 +1047,7 @@ pub async fn post_messages(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_request_with_history_reasoning(&payload, state.tool_compatibility_mode, state.native_reasoning_history_enabled)
     {
         Ok(result) => result,
         Err(e) => {
@@ -2339,12 +2340,10 @@ fn build_non_stream_content(
             "type": "text",
             "text": text_content
         }));
-    } else if has_native_thinking {
-        content.push(json!({
-            "type": "text",
-            "text": native_thinking
-        }));
     }
+    // Native reasoning must never be relabeled as ordinary text. When thinking
+    // is disabled and there is no visible output, preserve the empty content
+    // response (tool blocks are appended by the caller).
     content
 }
 
@@ -2555,6 +2554,7 @@ pub async fn post_messages_cc(
             payload_stream,
             key_ctx.group.clone(),
             state.tool_compatibility_mode,
+            state.native_reasoning_history_enabled,
             state.cache_meter.clone(),
             key_ctx.key_id,
             state.custom_headers.clone(),
@@ -2566,7 +2566,7 @@ pub async fn post_messages_cc(
     let structured_schema = inject_system_instruction(&mut payload);
 
     // 转换请求
-    let conversion_result = match convert_request_with_mode(&payload, state.tool_compatibility_mode)
+    let conversion_result = match convert_request_with_history_reasoning(&payload, state.tool_compatibility_mode, state.native_reasoning_history_enabled)
     {
         Ok(result) => result,
         Err(e) => {
@@ -2907,7 +2907,7 @@ mod tests {
             })).unwrap();
             override_thinking_from_model_name(&mut payload);
             assert_eq!(payload.thinking.as_ref().unwrap().thinking_type, "adaptive");
-            let conversion = convert_request_with_mode(&payload, ToolCompatibilityMode::ClaudeCode).unwrap();
+            let conversion = crate::anthropic::converter::convert_request_with_mode(&payload, ToolCompatibilityMode::ClaudeCode).unwrap();
             let fields = conversion.additional_model_request_fields.unwrap();
             let actual = if model.starts_with("gpt-") {
                 fields.reasoning.unwrap().effort
@@ -3467,7 +3467,7 @@ mod tests {
     }
 
     #[test]
-    fn non_stream_native_thinking_downgrades_to_text_when_thinking_disabled() {
+    fn non_stream_native_thinking_is_not_text_when_thinking_disabled() {
         let content = build_non_stream_content(
             false,
             String::new(),
@@ -3476,9 +3476,37 @@ mod tests {
             vec!["ignored-redacted".to_string()],
         );
 
-        assert_eq!(content.len(), 1);
-        assert_eq!(content[0]["type"], "text");
-        assert_eq!(content[0]["text"], "native thinking fallback");
+        assert!(content.is_empty());
+        // A client replaying these content blocks cannot reintroduce the
+        // suppressed reasoning as text on the next turn.
+        assert!(!serde_json::to_string(&content).unwrap().contains("native thinking"));
+    }
+
+    #[test]
+    fn non_stream_disabled_thinking_keeps_only_visible_answer() {
+        let content = build_non_stream_content(
+            false,
+            "answer".into(),
+            "private reasoning".into(),
+            Some("private-signature".into()),
+            vec!["private-redacted".into()],
+        );
+        assert_eq!(content, vec![json!({"type": "text", "text": "answer"})]);
+    }
+
+    #[test]
+    fn non_stream_thinking_only_preserves_type_and_signature_when_enabled() {
+        let content = build_non_stream_content(
+            true,
+            String::new(),
+            "native reasoning".into(),
+            Some("real-signature".into()),
+            Vec::new(),
+        );
+        assert_eq!(content, vec![json!({
+            "type": "thinking", "thinking": "native reasoning",
+            "signature": "real-signature"
+        })]);
     }
 
     #[test]

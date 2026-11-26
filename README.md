@@ -619,6 +619,7 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 - `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`：`1_000_000`（静态模型声明最大输出为 `64_000`）
 - 其它 `gpt-5.*`：`272_000`
 - `claude-sonnet-4.6`、`claude-sonnet-4.8`、`claude-sonnet-5`、`claude-sonnet-5.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-opus-5.5`、`claude-haiku-5.5`、`claude-fable-5`：`1_000_000`
+- `grok-4.7`：`500_000`
 - 其它模型：`200_000`
 
 ### 自定义模型
@@ -976,7 +977,7 @@ credential.apiRegion -> credential.region -> config.apiRegion -> config.region
 | `amazonaws`（默认） | `q.{apiRegion}.amazonaws.com` | 原有行为 |
 | `kiro` | `runtime.{apiRegion}.kiro.dev` | 新版 Kiro IDE / Kiro CLI 使用的域名；官方客户端只内置 `us-east-1`、`eu-central-1` 等少数区域 |
 
-Token 刷新、用量查询、`ListAvailableProfiles` 等 REST 接口不受影响。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
+用量、模型列表、Profile 查询及偏好设置随域名选择切换：`kiro` 使用 `management.{region}.kiro.dev`，`amazonaws` 使用 `q.{region}.amazonaws.com`，只保留域内区域回退。Token 刷新不受影响。切换及失败回滚均清空模型缓存，旧的在途请求不会回填缓存，但原调用仍可能收到旧域响应。已有持久化 Profile ARN 保留，不会自动重新选取；首次发现则使用当前域。可在 Admin 面板「调度设置 → 上游域名」切换，或调用 `PUT /api/admin/config/api-domain`（Body：`{"domain":"kiro"}`），立即生效并写回 `config.json`，无需重启。
 
 ### 代理优先级
 
@@ -1061,7 +1062,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 - 构建并推送 Docker Hub 多架构镜像。
 - 创建 GitHub Release。
 
-当前稳定版：[v0.9.8](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.8)。
+当前稳定版：[v0.9.9](https://github.com/ZyphrZero/kiro.rs/releases/tag/v0.9.9)。
 
 Docker 镜像：
 
@@ -1147,9 +1148,12 @@ git diff --check
 
 ## Fork 保留功能
 
-本分支同步上游 0.9.8，保留独立代理池、补货上游管理、Webhook 入库、提号统计与凭据页一键补货。支持 Legacy、KiroApp、Kiro Market、Kiro CEO 和直推 Key Webhook 平台；上游账号与事件文件保存在 `credentials.json` 同目录。
+本分支同步最新上游 master（基于 0.9.9，包含管理域名修复），保留独立代理池、补货上游管理、Webhook 入库、提号统计与凭据页一键补货。支持 Legacy、KiroApp、Kiro Market、Kiro CEO 和直推 Key Webhook 平台；上游账号与事件文件保存在 `credentials.json` 同目录。
 
 凭据管理页顶部显示整个账号池的总并发和正在处理请求的账号数，每两秒与当前页一起更新，翻页和筛选不会把汇总缩小到当前页；各账号显示今日请求数、最近 60 秒 RPM 和在途请求并发；卡片和紧凑列表均支持新版隐私开关。流式、Thinking、结构化输出和结束原因采用上游实现，不再附加分支的工具结果空白续轮重试。
 
-Kiro 请求历史不再把 `thinking` / `redacted_thinking` 块拼进普通正文（包括最近一轮工具调用前的思考）。模型的 thinking / effort 配置以及返回客户端的思考内容仍然保留；正文与工具调用、工具结果按原流程转换。该修复按内容块类型处理，不删除普通文本中用于说明或代码示例的字面标签。
-历史 thinking 里独有的计划或判断将不再进入后续 Kiro 请求；需要跨轮保留的结论应写在正常正文或工具结果中。客户端已保存的原始消息不会被此转换修改。
+Kiro 历史始终不把 `thinking` / `redacted_thinking` 拼进普通正文，模型当前的 thinking / effort 与返回客户端的思考内容继续保留。正常正文、工具调用和工具结果保留，普通文本里的字面标签示例不会被正则清理。
+
+`nativeReasoningHistoryEnabled` 默认 `false`：省略历史推理，只有历史 thinking 中的计划不会进入后续上下文。可在“系统设置 → 模型配置 → 原生历史推理回传”切换，或在 config.json 显式配置。管理 API 为 `GET/PUT /api/admin/config/native-reasoning-history`，PUT 请求体为 `{"enabled":true}`。保存成功后新请求立即生效，在途请求及同一请求的 WebSearch 内部轮次保持原设置。
+
+开启时按上游保守规则通过独立的 `reasoningContent` 回传单个有效签名块或有效 redacted 块；多段、无签名、占位签名及压缩历史仍省略，绝不降级为正文。HTTP 400 明确返回 `THINKING_SIGNATURE_INVALID` 且有预算时，移除原生历史推理后重试一次，消耗已有总重试和单账号预算。该开关不承诺消除所有拒答，原生历史签名尚未使用真实 Kiro 凭据验收。

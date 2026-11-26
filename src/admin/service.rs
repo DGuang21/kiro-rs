@@ -2541,10 +2541,7 @@ impl AdminService {
     pub async fn pull_update_image(&self) -> Result<ImageUpdateResponse, AdminServiceError> {
         let (proxy, token) = {
             let runtime = self.update_config.lock();
-            (
-                self.token_manager.proxy(),
-                runtime.github_token.clone(),
-            )
+            (self.token_manager.proxy(), runtime.github_token.clone())
         };
         let exe = super::binary_update::current_executable()?;
 
@@ -2589,10 +2586,7 @@ impl AdminService {
     pub async fn apply_image_update(&self) -> Result<ImageUpdateResponse, AdminServiceError> {
         let (proxy, token) = {
             let runtime = self.update_config.lock();
-            (
-                self.token_manager.proxy(),
-                runtime.github_token.clone(),
-            )
+            (self.token_manager.proxy(), runtime.github_token.clone())
         };
         let exe = super::binary_update::current_executable()?;
 
@@ -3068,6 +3062,23 @@ impl AdminService {
             .set_api_domain(req.domain)
             .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
         Ok(self.get_api_domain())
+    }
+
+    pub fn get_native_reasoning_history(&self) -> super::types::NativeReasoningHistoryConfig {
+        super::types::NativeReasoningHistoryConfig {
+            enabled: self.token_manager.native_reasoning_history_enabled(),
+        }
+    }
+
+    pub fn set_native_reasoning_history(
+        &self,
+        req: super::types::NativeReasoningHistoryConfig,
+    ) -> Result<super::types::NativeReasoningHistoryConfig, AdminServiceError> {
+        let enabled = self
+            .token_manager
+            .set_native_reasoning_history_enabled(req.enabled)
+            .map_err(|error| AdminServiceError::InternalError(error.to_string()))?;
+        Ok(super::types::NativeReasoningHistoryConfig { enabled })
     }
 
     pub fn get_tool_compatibility_mode(&self) -> ToolCompatibilityConfig {
@@ -4202,6 +4213,7 @@ impl AdminService {
                     probe_api_key_region(
                         &us_credentials,
                         config,
+                        self.token_manager.api_domain(),
                         key,
                         us_proxy.as_ref(),
                         "us-east-1",
@@ -4209,6 +4221,7 @@ impl AdminService {
                     probe_api_key_region(
                         &eu_credentials,
                         config,
+                        self.token_manager.api_domain(),
                         key,
                         eu_proxy.as_ref(),
                         "eu-central-1",

@@ -31,6 +31,14 @@ pub enum ApiDomain {
 }
 
 impl ApiDomain {
+    /// Management APIs use a separate host from streaming requests on Kiro.
+    pub fn management_host(self, region: &str) -> String {
+        match self {
+            Self::Amazonaws => format!("q.{}.amazonaws.com", region),
+            Self::Kiro => format!("management.{}.kiro.dev", region),
+        }
+    }
+
     pub fn runtime_host(self, region: &str) -> String {
         match self {
             Self::Amazonaws => format!("q.{}.amazonaws.com", region),
@@ -367,6 +375,10 @@ pub struct Config {
     #[serde(default = "default_tool_compatibility_mode")]
     pub tool_compatibility_mode: ToolCompatibilityMode,
 
+    /// 是否通过原生 reasoningContent 回传历史推理（默认关闭，不影响当前模型思考）。
+    #[serde(default)]
+    pub native_reasoning_history_enabled: bool,
+
     /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "ide"）
     #[serde(default = "default_endpoint")]
     pub default_endpoint: String,
@@ -651,6 +663,7 @@ impl Default for Config {
             max_total_retries: default_max_total_retries(),
             extract_thinking: default_extract_thinking(),
             tool_compatibility_mode: default_tool_compatibility_mode(),
+            native_reasoning_history_enabled: false,
             default_endpoint: default_endpoint(),
             api_domain: ApiDomain::default(),
             cache_metering_enabled: None,

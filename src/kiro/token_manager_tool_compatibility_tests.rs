@@ -166,3 +166,47 @@ fn tool_mode_serializes_persistence_and_publication() {
         Config::load(&file.0).unwrap().tool_compatibility_mode
     );
 }
+
+#[test]
+fn native_history_defaults_off_and_roundtrips_without_changing_other_config() {
+    assert!(!Config::default().native_reasoning_history_enabled);
+    assert!(
+        !serde_json::from_str::<Config>("{}")
+            .unwrap()
+            .native_reasoning_history_enabled
+    );
+    let file = ConfigFile::new();
+    let manager = file.manager();
+    assert!(!manager.native_reasoning_history_enabled());
+    for enabled in [true, false, true] {
+        assert_eq!(
+            manager
+                .set_native_reasoning_history_enabled(enabled)
+                .unwrap(),
+            enabled
+        );
+        assert_eq!(file.manager().native_reasoning_history_enabled(), enabled);
+        let saved = Config::load(&file.0).unwrap();
+        assert_eq!(saved.native_reasoning_history_enabled, enabled);
+        assert_eq!(saved.region, "eu-central-1");
+    }
+}
+
+#[test]
+fn native_history_failed_save_does_not_publish_or_change_captured_request() {
+    let file = ConfigFile::new();
+    let manager = Arc::new(file.manager());
+    let captured = manager.native_reasoning_history_enabled();
+    manager.set_native_reasoning_history_enabled(true).unwrap();
+    assert!(!captured);
+    std::fs::write(&file.0, "invalid json").unwrap();
+    assert!(manager.set_native_reasoning_history_enabled(false).is_err());
+    assert!(manager.native_reasoning_history_enabled());
+}
+
+#[test]
+fn native_history_requires_a_persistence_path() {
+    let manager = MultiTokenManager::new(Config::default(), vec![], None, None, false).unwrap();
+    assert!(manager.set_native_reasoning_history_enabled(true).is_err());
+    assert!(!manager.native_reasoning_history_enabled());
+}

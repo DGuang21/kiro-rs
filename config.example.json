@@ -25,5 +25,6 @@
   "cacheMeteringMissDiagnostics": true,
   "traceEnabled": true,
   "traceRetentionDays": 7,
-  "usageLogRetentionDays": 31
+  "usageLogRetentionDays": 31,
+  "nativeReasoningHistoryEnabled": false
 }

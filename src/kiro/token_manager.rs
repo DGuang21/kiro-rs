@@ -591,6 +591,7 @@ fn set_user_preference_body(
 pub(crate) async fn get_usage_limits(
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<UsageLimitsResponse> {
@@ -620,7 +621,7 @@ pub(crate) async fn get_usage_limits(
 
     let mut last_error: Option<String> = None;
     for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
-        let host = format!("q.{}.amazonaws.com", region);
+        let host = api_domain.management_host(region);
         let url = usage_limits_url(&host, *profile_arn);
 
         let mut request = client
@@ -696,6 +697,7 @@ pub(crate) async fn get_usage_limits(
 pub(crate) async fn probe_api_key_region(
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
     api_region: &str,
@@ -705,6 +707,7 @@ pub(crate) async fn probe_api_key_region(
         &client,
         credentials,
         config,
+        api_domain,
         token,
         api_region,
         credentials.effective_profile_arn(),
@@ -734,6 +737,7 @@ async fn send_usage_limits_request(
     client: &reqwest::Client,
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     api_region: &str,
     profile_arn: Option<&str>,
@@ -742,7 +746,7 @@ async fn send_usage_limits_request(
     // 用量类接口固定用 USAGE_API_KIRO_VERSION：新版 IDE 会强制要求 profileArn，
     // 对 Enterprise/IdC 账号失败；该版本无需 profileArn。
     let kiro_version = USAGE_API_KIRO_VERSION;
-    let host = format!("q.{}.amazonaws.com", api_region);
+    let host = api_domain.management_host(api_region);
     let url = usage_limits_url(&host, profile_arn);
     let user_agent = format!(
         "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
@@ -770,6 +774,7 @@ async fn send_usage_limits_request(
 pub(crate) async fn get_available_models(
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<ListAvailableModelsResponse> {
@@ -797,7 +802,7 @@ pub(crate) async fn get_available_models(
 
     let mut last_error: Option<String> = None;
     for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
-        let host = format!("q.{}.amazonaws.com", region);
+        let host = api_domain.management_host(region);
         let url = available_models_url(&host, *profile_arn);
 
         let mut request = client
@@ -880,6 +885,7 @@ pub(crate) async fn get_available_models(
 pub(crate) async fn list_available_profiles(
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<ListAvailableProfilesResponse> {
@@ -903,7 +909,7 @@ pub(crate) async fn list_available_profiles(
     let mut last_error: Option<String> = None;
     let mut empty_seen = false;
     for region in candidates.iter() {
-        let host = format!("q.{}.amazonaws.com", region);
+        let host = api_domain.management_host(region);
         let url = format!("https://{}/", host);
 
         let mut request = client
@@ -974,6 +980,7 @@ pub(crate) async fn list_available_profiles(
 pub(crate) async fn set_user_preference(
     credentials: &KiroCredentials,
     config: &Config,
+    api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
     overage_status: &str, // "ENABLED" or "DISABLED"
@@ -1002,7 +1009,7 @@ pub(crate) async fn set_user_preference(
 
     let mut last_error: Option<String> = None;
     for (idx, region) in candidates.iter().enumerate() {
-        let host = format!("q.{}.amazonaws.com", region);
+        let host = api_domain.management_host(region);
         let url = format!("https://{}/setUserPreference", host);
 
         let mut request = client
@@ -1396,6 +1403,7 @@ pub struct MultiTokenManager {
     /// 对话 / MCP 上游域名（运行时可修改）
     api_domain: Mutex<ApiDomain>,
     tool_compatibility_mode: Mutex<ToolCompatibilityMode>,
+    native_reasoning_history_enabled: AtomicBool,
     /// 会话粘性路由：会话 → 上一轮成功凭据 的绑定表（运行时可开关 / 改 TTL）
     session_affinity: SessionAffinity,
     /// 账号级 429 限流故障转移开关（运行时可修改）
@@ -1571,12 +1579,15 @@ impl MultiTokenManager {
     ) -> anyhow::Result<Self> {
         // 计算当前最大 ID，为没有 ID 的凭据分配新 ID
         let max_existing_id = credentials.iter().filter_map(|c| c.id).max().unwrap_or(0);
-        let reserved_id = credentials_path.as_deref()
+        let reserved_id = credentials_path
+            .as_deref()
             .map(super::credential_dedup::reserved_id)
             .transpose()?
             .unwrap_or(0);
-        let mut next_id = max_existing_id.max(reserved_id)
-            .checked_add(1).ok_or_else(|| anyhow::anyhow!("凭据 ID 已耗尽"))?;
+        let mut next_id = max_existing_id
+            .max(reserved_id)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("凭据 ID 已耗尽"))?;
         let mut has_new_ids = false;
         let mut has_new_machine_ids = false;
         let config_ref = &config;
@@ -1693,6 +1704,7 @@ impl MultiTokenManager {
         let load_balancing_mode = config.load_balancing_mode.clone();
         let api_domain = config.api_domain;
         let tool_compatibility_mode = config.tool_compatibility_mode;
+        let native_reasoning_history_enabled = config.native_reasoning_history_enabled;
         let session_affinity = SessionAffinity::new(
             config.session_affinity_enabled,
             config.session_affinity_ttl_secs,
@@ -1729,6 +1741,7 @@ impl MultiTokenManager {
             group_manager: RwLock::new(None),
             api_domain: Mutex::new(api_domain),
             tool_compatibility_mode: Mutex::new(tool_compatibility_mode),
+            native_reasoning_history_enabled: AtomicBool::new(native_reasoning_history_enabled),
             session_affinity,
             account_throttle_failover: AtomicBool::new(throttle_failover),
             account_throttle_cooldown_secs: AtomicU64::new(throttle_cooldown_secs),
@@ -1961,7 +1974,14 @@ impl MultiTokenManager {
 
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        get_available_models(&credentials, &self.config, &token, effective_proxy.as_ref()).await
+        get_available_models(
+            &credentials,
+            &self.config,
+            self.api_domain(),
+            &token,
+            effective_proxy.as_ref(),
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -4234,9 +4254,14 @@ impl MultiTokenManager {
 
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        let profiles =
-            list_available_profiles(&credentials, &self.config, token, effective_proxy.as_ref())
-                .await?;
+        let profiles = list_available_profiles(
+            &credentials,
+            &self.config,
+            self.api_domain(),
+            token,
+            effective_proxy.as_ref(),
+        )
+        .await?;
 
         let Some(arn) = profiles.first_arn().map(|s| s.to_string()) else {
             // 无 Enterprise profile（如纯 BuilderID 账号）：保持占位符回退逻辑
@@ -4349,8 +4374,14 @@ impl MultiTokenManager {
 
         let global_proxy = self.proxy.lock().clone();
         let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-        let usage_limits =
-            get_usage_limits(&credentials, &self.config, &token, effective_proxy.as_ref()).await?;
+        let usage_limits = get_usage_limits(
+            &credentials,
+            &self.config,
+            self.api_domain(),
+            &token,
+            effective_proxy.as_ref(),
+        )
+        .await?;
 
         // 更新订阅等级到凭据（仅在发生变化时持久化）
         if let Some(subscription_title) = usage_limits.subscription_title() {
@@ -4628,6 +4659,7 @@ impl MultiTokenManager {
         set_user_preference(
             &credentials,
             &self.config,
+            self.api_domain(),
             &token,
             effective_proxy.as_ref(),
             overage_status,
@@ -5232,12 +5264,30 @@ impl MultiTokenManager {
             return Ok(());
         }
         *self.api_domain.lock() = domain;
+        self.invalidate_all_model_caches();
         if let Err(err) = self.update_config_file(move |config| config.api_domain = domain) {
             *self.api_domain.lock() = previous;
+            self.invalidate_all_model_caches();
             return Err(err);
         }
         tracing::info!("上游域名已设置为: {:?}", domain);
         Ok(())
+    }
+
+    pub fn native_reasoning_history_enabled(&self) -> bool {
+        self.native_reasoning_history_enabled
+            .load(Ordering::Acquire)
+    }
+
+    pub fn set_native_reasoning_history_enabled(&self, enabled: bool) -> anyhow::Result<bool> {
+        let _update_guard = self.runtime_config_update_lock.lock();
+        if self.config.config_path().is_none() {
+            anyhow::bail!("配置文件路径未知，无法保存原生历史推理回传设置");
+        }
+        self.update_config_file(|config| config.native_reasoning_history_enabled = enabled)?;
+        self.native_reasoning_history_enabled
+            .store(enabled, Ordering::Release);
+        Ok(enabled)
     }
 
     pub fn tool_compatibility_mode(&self) -> ToolCompatibilityMode {
@@ -7337,7 +7387,11 @@ mod tests {
         )
         .unwrap();
         for domain in [ApiDomain::Kiro, ApiDomain::Amazonaws, ApiDomain::Kiro] {
+            seed_model_cache(&manager, 1, &["old"]);
+            let epoch = manager.model_cache_epoch.load(Ordering::Relaxed);
             manager.set_api_domain(domain).unwrap();
+            assert!(manager.model_cache.lock().is_empty());
+            assert!(manager.model_cache_epoch.load(Ordering::Relaxed) > epoch);
             assert_eq!(manager.api_domain(), domain);
             let persisted = Config::load(&config_path).unwrap();
             assert_eq!(persisted.api_domain, domain);
@@ -7369,7 +7423,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(&config_path, "invalid json").unwrap();
+        seed_model_cache(&manager, 1, &["old"]);
+        let epoch = manager.model_cache_epoch.load(Ordering::Relaxed);
         assert!(manager.set_api_domain(ApiDomain::Kiro).is_err());
+        assert!(manager.model_cache.lock().is_empty());
+        assert_eq!(manager.model_cache_epoch.load(Ordering::Relaxed), epoch + 2);
         assert_eq!(manager.api_domain(), ApiDomain::Amazonaws);
         std::fs::write(&config_path, "{}").unwrap();
         #[cfg(windows)]
@@ -10093,5 +10151,122 @@ mod fork_scheduler_tests {
             picked.insert(id);
         }
         assert_eq!(picked, HashSet::from([1, 2]));
+    }
+}
+
+#[cfg(test)]
+mod management_transport_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn management_requests_use_selected_domain_and_region() {
+        for domain in [ApiDomain::Amazonaws, ApiDomain::Kiro] {
+            for region in ["us-east-1", "eu-central-1"] {
+                for operation in 0..5 {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let proxy = ProxyConfig {
+                        url: format!("http://{}", listener.local_addr().unwrap()),
+                        username: None,
+                        password: None,
+                    };
+                    let expected = format!(
+                        "CONNECT {}:443 HTTP/1.1\r\n",
+                        domain.management_host(region)
+                    );
+                    let server = tokio::spawn(async move {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let mut stream = BufReader::new(stream);
+                        let mut line = String::new();
+                        stream.read_line(&mut line).await.unwrap();
+                        assert_eq!(line, expected);
+                        stream
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                            .await
+                            .unwrap();
+                    });
+                    // Deliberately disagree with the runtime argument to catch static config use.
+                    let mut config = Config::default();
+                    config.api_domain = if domain == ApiDomain::Kiro {
+                        ApiDomain::Amazonaws
+                    } else {
+                        ApiDomain::Kiro
+                    };
+                    let credentials = KiroCredentials {
+                        auth_region: Some(region.into()),
+                        ..KiroCredentials::default()
+                    };
+                    let request = async {
+                        match operation {
+                            0 => assert!(
+                                get_usage_limits(
+                                    &credentials,
+                                    &config,
+                                    domain,
+                                    "test",
+                                    Some(&proxy)
+                                )
+                                .await
+                                .is_err()
+                            ),
+                            1 => assert!(
+                                get_available_models(
+                                    &credentials,
+                                    &config,
+                                    domain,
+                                    "test",
+                                    Some(&proxy)
+                                )
+                                .await
+                                .is_err()
+                            ),
+                            2 => assert!(
+                                list_available_profiles(
+                                    &credentials,
+                                    &config,
+                                    domain,
+                                    "test",
+                                    Some(&proxy)
+                                )
+                                .await
+                                .is_err()
+                            ),
+                            3 => assert!(
+                                set_user_preference(
+                                    &credentials,
+                                    &config,
+                                    domain,
+                                    "test",
+                                    Some(&proxy),
+                                    "DISABLED"
+                                )
+                                .await
+                                .is_err()
+                            ),
+                            _ => assert!(
+                                probe_api_key_region(
+                                    &credentials,
+                                    &config,
+                                    domain,
+                                    "test",
+                                    Some(&proxy),
+                                    region
+                                )
+                                .await
+                                .is_err()
+                            ),
+                        }
+                    };
+                    tokio::time::timeout(std::time::Duration::from_secs(5), request)
+                        .await
+                        .unwrap();
+                    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+        }
     }
 }

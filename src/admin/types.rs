@@ -12,6 +12,12 @@ pub struct ToolCompatibilityConfig {
     pub mode: crate::model::config::ToolCompatibilityMode,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeReasoningHistoryConfig {
+    pub enabled: bool,
+}
+
 // ============ 凭据状态 ============
 
 /// 所有凭据状态响应

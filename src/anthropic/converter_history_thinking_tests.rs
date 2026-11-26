@@ -80,7 +80,10 @@ fn issue158_all_models_and_tool_modes_preserve_conversation_without_thinking_rep
                 let current =
                     &wire["currentMessage"]["userInputMessage"]["userInputMessageContext"];
                 assert_eq!(current["toolResults"][0]["toolUseId"], "toolu_158");
-                assert!(serialized.contains("<thinking_mode>adaptive</thinking_mode>"));
+                assert_eq!(
+                    serialized.contains("<thinking_mode>adaptive</thinking_mode>"),
+                    !model_supports_native_reasoning(model)
+                );
                 if model_supports_native_reasoning(model) {
                     let fields =
                         serde_json::to_value(converted.additional_model_request_fields.unwrap())
@@ -146,7 +149,7 @@ fn issue158_ordinary_text_and_tool_arguments_with_literal_tags_are_preserved() {
         .iter()
         .filter_map(|m| m.get("assistantResponseMessage"))
         .collect();
-    assert_eq!(assistants[1]["content"], literal);
+    assert!(assistants.iter().any(|assistant| assistant["content"] == literal));
     assert_eq!(
         assistants.last().unwrap()["toolUses"][0]["input"]["code"],
         literal

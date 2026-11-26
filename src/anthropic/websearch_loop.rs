@@ -39,7 +39,9 @@ use crate::kiro::provider::KiroProvider;
 use crate::token;
 
 use super::cache_metering::{CacheUsage, SharedCacheMeter};
-use super::converter::{ConversionError, convert_request_with_mode, get_context_window_size};
+use super::converter::{
+    ConversionError, convert_request_with_history_reasoning, get_context_window_size,
+};
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
     map_provider_error,
@@ -376,7 +378,8 @@ async fn decode_round(
                         }
                     } else {
                         // L10：与普通流式路径一致，上游异常让本轮失败，不当成正常结束。
-                        stream_error = Some(format!("upstream exception {exception_type}: {message}"));
+                        stream_error =
+                            Some(format!("upstream exception {exception_type}: {message}"));
                         break 'read;
                     }
                 }
@@ -395,7 +398,9 @@ async fn decode_round(
     if !is_refusal(&stop_reason_override) {
         match native_stop_reason.as_deref() {
             Some("MAX_TOKENS") => stop_reason_override = Some("max_tokens".to_string()),
-            Some("MODEL_CONTEXT_WINDOW_EXCEEDED") => stop_reason_override = Some("model_context_window_exceeded".to_string()),
+            Some("MODEL_CONTEXT_WINDOW_EXCEEDED") => {
+                stop_reason_override = Some("model_context_window_exceeded".to_string())
+            }
             Some("STOP_SEQUENCE") => stop_reason_override = Some("stop_sequence".to_string()),
             None if context_window_full && stop_reason_override.is_none() => {
                 stop_reason_override = Some("model_context_window_exceeded".to_string());
@@ -474,8 +479,13 @@ async fn run_round(
     tracer: &RequestTracer,
     group: Option<&str>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    native_reasoning_history_enabled: bool,
 ) -> Result<(RoundOutcome, u64), RoundFailure> {
-    let conversion = match convert_request_with_mode(payload, tool_compatibility_mode) {
+    let conversion = match convert_request_with_history_reasoning(
+        payload,
+        tool_compatibility_mode,
+        native_reasoning_history_enabled,
+    ) {
         Ok(c) => c,
         Err(e) => {
             let (et, msg) = match &e {
@@ -1382,6 +1392,7 @@ pub(super) async fn run_web_search_loop(
     stream_client: bool,
     group: Option<String>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    native_reasoning_history_enabled: bool,
     cache_meter: Option<SharedCacheMeter>,
     key_id: u64,
     custom_headers: Option<crate::model::custom_headers::CustomHeadersManager>,
@@ -1394,6 +1405,7 @@ pub(super) async fn run_web_search_loop(
             tracer.clone(),
             group.clone(),
             tool_compatibility_mode,
+            native_reasoning_history_enabled,
             cache_meter,
             key_id,
             None,
@@ -1433,6 +1445,7 @@ pub(super) async fn run_web_search_loop(
                 tracer_inner,
                 group_inner,
                 tool_compatibility_mode,
+                native_reasoning_history_enabled,
                 cache_meter,
                 key_id,
                 Some(&mut emitter),
@@ -1481,6 +1494,7 @@ async fn run_web_search_loop_inner(
     tracer: Arc<RequestTracer>,
     group: Option<String>,
     tool_compatibility_mode: ToolCompatibilityMode,
+    native_reasoning_history_enabled: bool,
     cache_meter: Option<SharedCacheMeter>,
     key_id: u64,
     mut emitter: Option<&mut WebSearchSseEmitter>,
@@ -1513,17 +1527,26 @@ async fn run_web_search_loop_inner(
                 tracer.as_ref(),
                 group.as_deref(),
                 tool_compatibility_mode,
+                native_reasoning_history_enabled,
             )
             .await
             {
                 Ok(v) => v,
                 Err(failure) => {
-                    if failure.response.status() == StatusCode::UNAUTHORIZED && round_idx == 0 && empty_retries == 0 {
+                    if failure.response.status() == StatusCode::UNAUTHORIZED
+                        && round_idx == 0
+                        && empty_retries == 0
+                    {
                         settlement.discard();
                         return failure.response;
                     }
                     if failure.response.status() == StatusCode::UNAUTHORIZED {
-                        settlement.finish("error", "error", Some(failure.error_type), Some(&failure.error_message));
+                        settlement.finish(
+                            "error",
+                            "error",
+                            Some(failure.error_type),
+                            Some(&failure.error_message),
+                        );
                         return failure.response;
                     }
                     if let Some(usage) = failure.token_usage {
@@ -2143,7 +2166,10 @@ mod tests {
             .find(|data| data["content_block"]["type"] == "web_search_tool_result")
             .unwrap()["content_block"]["tool_use_id"];
         assert!(srv_id.is_string());
-        assert_eq!(result_ref, srv_id, "streamed result must reference its server_tool_use");
+        assert_eq!(
+            result_ref, srv_id,
+            "streamed result must reference its server_tool_use"
+        );
 
         let stops: Vec<i64> = events
             .iter()
@@ -2698,7 +2724,10 @@ mod tests {
             .iter()
             .find(|c| c["type"] == "web_search_tool_result")
             .unwrap();
-        assert_eq!(res["tool_use_id"], srv["id"], "result must reference its server_tool_use");
+        assert_eq!(
+            res["tool_use_id"], srv["id"],
+            "result must reference its server_tool_use"
+        );
         assert!(
             content
                 .iter()
@@ -3601,8 +3630,14 @@ mod tests {
             settlement.finish(status, status, None, None);
             drop(settlement);
             let snapshot = manager.list().remove(0);
-            assert_eq!(snapshot.total_successful_calls, u64::from(status == "success"));
-            assert_eq!(snapshot.total_credits, if status == "success" { 0.75 } else { 0.0 });
+            assert_eq!(
+                snapshot.total_successful_calls,
+                u64::from(status == "success")
+            );
+            assert_eq!(
+                snapshot.total_credits,
+                if status == "success" { 0.75 } else { 0.0 }
+            );
         }
     }
 
