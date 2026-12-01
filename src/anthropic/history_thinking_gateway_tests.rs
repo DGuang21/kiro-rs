@@ -148,3 +148,79 @@ async fn native_history_request_snapshot_is_stable_across_runtime_updates() {
     f.task.abort();
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn refusal_fallback_preserves_native_history_switch_without_plaintext_replay() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    for enabled in [false, true] {
+        for mode in [
+            ToolCompatibilityMode::Raw,
+            ToolCompatibilityMode::ClaudeCode,
+        ] {
+            for endpoint in ["messages", "cc"] {
+                for streaming in [false, true] {
+                    let mut config = Config::default();
+                    config.native_reasoning_history_enabled = enabled;
+                    config.tool_compatibility_mode = mode;
+                    let f = fixture_with_config(Mode::RefusalFallbackCyber, config).await;
+                    let manager = RefusalFallbackManager::new(RefusalFallbackConfig {
+                        enabled: true,
+                        session_ttl_secs: 0,
+                        ..Default::default()
+                    });
+                    let state = f.state.clone().with_refusal_fallback(Some(manager.clone()));
+                    let payload = json!({
+                        "model":"claude-opus-5.5", "max_tokens":512, "stream":streaming,
+                        "thinking":{"type":"adaptive"},
+                        "tools":[{"name":"run_code","input_schema":{"type":"object"}}],
+                        "messages":[
+                            {"role":"user","content":"run this"},
+                            {"role":"assistant","content":[
+                                {"type":"thinking","thinking":"HISTORY_FALLBACK_SECRET","signature":"valid-signed-history"},
+                                {"type":"text","text":"I will run the tool."},
+                                {"type":"tool_use","id":"toolu_call","name":"run_code","input":{}}
+                            ]},
+                            {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_call","content":"42"}]}
+                        ]
+                    });
+                    let req = Json(serde_json::from_value(payload).unwrap());
+                    let resp = if endpoint == "cc" {
+                        post_messages_cc(axum::extract::State(state), Extension(key()), req).await
+                    } else {
+                        post_messages(axum::extract::State(state), Extension(key()), req).await
+                    };
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let body = body_string(resp).await;
+                    assert!(body.contains("Fallback answer from 4.8"), "{body}");
+                    assert!(!body.contains("HISTORY_FALLBACK_SECRET"));
+                    assert_eq!(manager.stats().fallback_triggered, 1);
+                    let bodies = f.bodies.lock();
+                    assert_eq!(bodies.len(), 2);
+                    for wire in bodies.iter() {
+                        let assistant =
+                            &wire["conversationState"]["history"][1]["assistantResponseMessage"];
+                        assert_eq!(assistant["content"], "I will run the tool.");
+                        assert_eq!(
+                            assistant.get("reasoningContent").is_some(),
+                            enabled,
+                            "{wire}"
+                        );
+                        if enabled {
+                            assert_eq!(
+                                assistant["reasoningContent"]["reasoningText"]["text"],
+                                "HISTORY_FALLBACK_SECRET"
+                            );
+                        }
+                        assert!(
+                            !assistant["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("<thinking>")
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
