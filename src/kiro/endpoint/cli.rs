@@ -11,6 +11,22 @@
 use reqwest::RequestBuilder;
 
 use super::{KiroEndpoint, RequestContext};
+use crate::model::config::Config;
+
+pub(crate) fn cli_user_agent(config: &Config, api: &str, api_version: &str) -> String {
+    format!(
+        "aws-sdk-rust/1.6.0 ua/2.1 api/{api}/{api_version} os/{} lang/rust/1.94.1 md/appVersion-{} app/AmazonQ-For-CLI",
+        config.system_version, config.cli_version,
+    )
+}
+
+pub(crate) fn cli_x_amz_user_agent(config: &Config, api: &str, api_version: &str) -> String {
+    let client = (api == "kirocontrolplanebearer").then_some(",C").unwrap_or_default();
+    format!(
+        "aws-sdk-rust/1.6.0 ua/2.1 api/{api}/{api_version} os/{} lang/rust/1.94.1 m/F{client} app/AmazonQ-For-CLI",
+        config.system_version,
+    )
+}
 
 pub const CLI_ENDPOINT_NAME: &str = "cli";
 
@@ -26,17 +42,11 @@ impl CliEndpoint {
     }
 
     fn user_agent(&self, ctx: &RequestContext<'_>) -> String {
-        format!(
-            "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/{} lang/rust/1.94.1 md/appVersion-{} app/AmazonQ-For-CLI",
-            ctx.config.system_version, ctx.config.cli_version,
-        )
+        cli_user_agent(ctx.config, "codewhispererstreaming", "0.1.19636")
     }
 
     fn x_amz_user_agent(&self, ctx: &RequestContext<'_>) -> String {
-        format!(
-            "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/{} lang/rust/1.94.1 m/F app/AmazonQ-For-CLI",
-            ctx.config.system_version,
-        )
+        cli_x_amz_user_agent(ctx.config, "codewhispererstreaming", "0.1.19636")
     }
 }
 
@@ -89,6 +99,10 @@ impl KiroEndpoint for CliEndpoint {
 
     fn decorate_mcp(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder {
         let mut req = req
+            .header(
+                "x-amz-target",
+                "AmazonCodeWhispererStreamingService.InvokeMCP",
+            )
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))

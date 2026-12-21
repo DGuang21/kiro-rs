@@ -509,7 +509,7 @@ fn is_builder_id_unsupported(status: u16, body: &str) -> bool {
     status == 403 && body.contains("AWS Builder ID is not supported")
 }
 
-/// 判断上游是否因 Kiro IDE 版本号过旧拒绝请求（403 `FEATURE_NOT_SUPPORTED`）。
+/// 判断上游是否因客户端版本过旧拒绝请求（403 `FEATURE_NOT_SUPPORTED`）。
 ///
 /// 这类 403 与账号权限/区域无关，不应继续盲目回退到另一个区域端点（否则会被另一区域的
 /// `User is not authorized to make this call.` 覆盖，掩盖真实的版本过期原因）。
@@ -519,16 +519,56 @@ fn is_unsupported_kiro_version(status: u16, body: &str) -> bool {
             || body.contains("This version of Kiro is no longer supported"))
 }
 
-/// `ListAvailableModels` 使用的 Kiro IDE 版本号：取实时拉取的最新版本（回退到 `config.kiro_version`）。
-fn available_models_kiro_version(config: &Config) -> String {
-    crate::kiro::kiro_version::effective(&config.kiro_version)
-}
-
 fn profile_arn_query(profile_arn: Option<&str>) -> String {
     match profile_arn {
         Some(arn) => format!("&profileArn={}", urlencoding::encode(arn)),
         None => String::new(),
     }
+}
+
+fn cli_management_request(
+    client: &reqwest::Client,
+    credentials: &KiroCredentials,
+    config: &Config,
+    token: &str,
+    host: &str,
+    url: String,
+    target: &str,
+    body: serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let api = if target.starts_with("KiroControlPlaneBearerService.") {
+        "kirocontrolplanebearer"
+    } else {
+        "codewhispererruntime"
+    };
+    let api_version = if api == "kirocontrolplanebearer" {
+        "0.1.0"
+    } else {
+        "0.1.19636"
+    };
+    let mut request = client
+        .post(url)
+        .header("content-type", "application/x-amz-json-1.0")
+        .header("x-amz-target", target)
+        .header("x-amzn-codewhisperer-optout", "false")
+        .header(
+            "x-amz-user-agent",
+            crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, api, api_version),
+        )
+        .header(
+            "user-agent",
+            crate::kiro::endpoint::cli::cli_user_agent(config, api, api_version),
+        )
+        .header("host", host)
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("amz-sdk-request", "attempt=1; max=3")
+        .header("Authorization", format!("Bearer {}", token))
+        .body(body.to_string());
+
+    if let Some(token_type) = credentials.token_type_header() {
+        request = request.header("tokentype", token_type);
+    }
+    request
 }
 
 /// 用量类接口的 403 回退候选：每个区域端点先带真实 profileArn 试，再退回不带。
@@ -571,16 +611,18 @@ fn should_retry_usage_api_without_profile_arn(
 }
 
 fn usage_limits_url(host: &str, profile_arn: Option<&str>) -> String {
+    let profile = profile_arn
+        .map(|arn| format!("profileArn={}&", urlencoding::encode(arn)))
+        .unwrap_or_default();
     format!(
-        "https://{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true{}",
-        host,
-        profile_arn_query(profile_arn)
+        "https://{}/?{}origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true",
+        host, profile
     )
 }
 
 fn available_models_url(host: &str, profile_arn: Option<&str>) -> String {
     format!(
-        "https://{}/ListAvailableModels?origin=AI_EDITOR{}",
+        "https://{}/?origin=KIRO_CLI{}",
         host,
         profile_arn_query(profile_arn)
     )
@@ -610,42 +652,17 @@ pub(crate) async fn get_usage_limits(
     token: &str,
     proxy: Option<&ProxyConfig>,
 ) -> anyhow::Result<UsageLimitsResponse> {
-    match get_usage_limits_with_version(
-        credentials,
-        config,
-        api_domain,
-        token,
-        proxy,
-        USAGE_API_KIRO_VERSION,
-    )
-    .await
-    {
-        Ok(data) => Ok(data),
-        Err((true, first_err)) => {
-            let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
-            if latest == USAGE_API_KIRO_VERSION {
-                return Err(first_err);
-            }
-            tracing::info!(
-                old_version = USAGE_API_KIRO_VERSION,
-                new_version = %latest,
-                "getUsageLimits 遇到上游版本淘汰（FEATURE_NOT_SUPPORTED），自动切换新版 Kiro UA 重试"
-            );
-            get_usage_limits_with_version(credentials, config, api_domain, token, proxy, &latest)
-                .await
-                .map_err(|(_, err)| err)
-        }
-        Err((false, err)) => Err(err),
-    }
+    get_usage_limits_request(credentials, config, api_domain, token, proxy)
+        .await
+        .map_err(|(_, error)| error)
 }
 
-async fn get_usage_limits_with_version(
+async fn get_usage_limits_request(
     credentials: &KiroCredentials,
     config: &Config,
     api_domain: ApiDomain,
     token: &str,
     proxy: Option<&ProxyConfig>,
-    kiro_version: &str,
 ) -> Result<UsageLimitsResponse, (bool, anyhow::Error)> {
     tracing::debug!("正在获取使用额度信息...");
 
@@ -653,17 +670,6 @@ async fn get_usage_limits_with_version(
     // 依据凭据 SSO 区域选择主端点，403 时回退到另一个端点。
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    // 构建 User-Agent headers
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
-
     let client = build_client(proxy, 60, config.tls_backend).map_err(|e| (false, e))?;
 
     let attempts = usage_api_attempts(credentials, &candidates);
@@ -673,20 +679,16 @@ async fn get_usage_limits_with_version(
         let host = api_domain.management_host(region);
         let url = usage_limits_url(&host, *profile_arn);
 
-        let mut request = client
-            .get(&url)
-            .header("x-amz-user-agent", &amz_user_agent)
-            .header("user-agent", &user_agent)
-            .header("host", &host)
-            .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close");
-
-        if let Some(token_type) = credentials.token_type_header() {
-            request = request.header("tokentype", token_type);
-        }
-
+        let request = cli_management_request(
+            &client,
+            credentials,
+            config,
+            token,
+            &host,
+            url,
+            "AmazonCodeWhispererService.GetUsageLimits",
+            serde_json::json!({}),
+        );
         let response = request.send().await.map_err(|e| (false, e.into()))?;
 
         let status = response.status();
@@ -707,8 +709,8 @@ async fn get_usage_limits_with_version(
             return Err((
                 true,
                 anyhow::anyhow!(
-                    "当前 Kiro IDE 版本 ({}) 已不被上游支持: {} {}",
-                    kiro_version,
+                    "当前 Kiro CLI 版本 ({}) 已不被上游支持: {} {}",
+                    config.cli_version,
                     status,
                     body_text
                 ),
@@ -756,9 +758,9 @@ async fn get_usage_limits_with_version(
 
 /// 获取该凭据当前可用的模型列表
 ///
-/// 上游接口：`GET https://q.{api_region}.amazonaws.com/ListAvailableModels?origin=AI_EDITOR`
+/// 上游接口：`POST https://management.{region}.kiro.dev/?origin=KIRO_CLI`，
+/// target 为 `KiroControlPlaneBearerService.ListAvailableModels`。
 /// 以该凭据的上游返回值为准，不根据订阅名称推断模型权限。
-/// 请求头与构造方式与 [`get_usage_limits`] 完全一致。
 pub(crate) async fn probe_api_key_region(
     credentials: &KiroCredentials,
     config: &Config,
@@ -768,80 +770,42 @@ pub(crate) async fn probe_api_key_region(
     api_region: &str,
 ) -> anyhow::Result<bool> {
     let client = build_client(proxy, 60, config.tls_backend)?;
-    let latest = crate::kiro::kiro_version::effective(&config.kiro_version);
-    let mut kiro_version = USAGE_API_KIRO_VERSION;
-    loop {
-        let response = send_usage_limits_request(
-            &client, credentials, config, api_domain, token, api_region,
-            credentials.effective_profile_arn(), kiro_version,
-        ).await?;
-        let status = response.status();
-        let rate_limit_error = (status.as_u16() == 429)
-            .then(|| UpstreamRateLimitError::from_headers(response.headers()));
-        let body = response.text().await?;
-        if let Some(error) = rate_limit_error {
-            return Err(error.into());
-        }
-        // Retry the newer UA in the same region: a version rejection says nothing
-        // about the key's region and must never trigger a US/EU misclassification.
-        if is_unsupported_kiro_version(status.as_u16(), &body)
-            && kiro_version == USAGE_API_KIRO_VERSION && latest != kiro_version
-        {
-            kiro_version = &latest;
-            continue;
-        }
-        return parse_usage_region_probe(status.as_u16(), &body, api_region);
+    let host = api_domain.management_host(api_region);
+    let url = format!("https://{host}/");
+    let response = cli_management_request(
+        &client,
+        credentials,
+        config,
+        token,
+        &host,
+        url,
+        "AmazonCodeWhispererService.GetProfile",
+        serde_json::json!({}),
+    )
+    .send()
+    .await?;
+    let status = response.status();
+    let rate_limit_error = (status.as_u16() == 429)
+        .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+    let body = response.text().await?;
+    if let Some(error) = rate_limit_error {
+        return Err(error.into());
     }
+    parse_usage_region_probe(status.as_u16(), &body, api_region)
 }
 
 fn parse_usage_region_probe(status: u16, body: &str, api_region: &str) -> anyhow::Result<bool> {
     if (200..300).contains(&status) {
-        let _: UsageLimitsResponse = serde_json::from_str(body)?;
+        let _: serde_json::Value = serde_json::from_str(body)?;
         return Ok(true);
     }
     if is_unsupported_kiro_version(status, body) {
-        bail!("区域 {} 探测失败，Kiro IDE 版本不被上游支持: {} {}", api_region, status, body);
+        bail!("区域 {} 探测失败，Kiro CLI 版本不被上游支持: {} {}", api_region, status, body);
     }
     if matches!(status, 401 | 403) {
         return Ok(false);
     }
     bail!("区域 {} 探测失败: {} {}", api_region, status, body);
-}
-
-async fn send_usage_limits_request(
-    client: &reqwest::Client,
-    credentials: &KiroCredentials,
-    config: &Config,
-    api_domain: ApiDomain,
-    token: &str,
-    api_region: &str,
-    profile_arn: Option<&str>,
-    kiro_version: &str,
-) -> anyhow::Result<reqwest::Response> {
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let host = api_domain.management_host(api_region);
-    let url = usage_limits_url(&host, profile_arn);
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        config.system_version, config.node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
-
-    let mut request = client
-        .get(&url)
-        .header("x-amz-user-agent", amz_user_agent)
-        .header("user-agent", user_agent)
-        .header("host", host)
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=1")
-        .header("Authorization", format!("Bearer {}", token))
-        .header("Connection", "close");
-
-    if let Some(token_type) = credentials.token_type_header() {
-        request = request.header("tokentype", token_type);
-    }
-
-    Ok(request.send().await?)
 }
 
 pub(crate) async fn get_available_models(
@@ -853,23 +817,9 @@ pub(crate) async fn get_available_models(
 ) -> anyhow::Result<ListAvailableModelsResponse> {
     tracing::debug!("正在获取可用模型列表...");
 
-    // ListAvailableModels 仅在 us-east-1 / eu-central-1 提供服务，
     // 依据凭据 SSO 区域选择主端点，403 时回退到另一个端点。
-    // 上游已淘汰 0.9.2 等老版 Kiro IDE UA（403 FEATURE_NOT_SUPPORTED），此处使用实时版本。
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = available_models_kiro_version(config);
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    // 构建 User-Agent headers（与 get_usage_limits 保持一致）
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
-
     let client = build_client(proxy, 60, config.tls_backend)?;
 
     let attempts = usage_api_attempts(credentials, &candidates);
@@ -879,20 +829,20 @@ pub(crate) async fn get_available_models(
         let host = api_domain.management_host(region);
         let url = available_models_url(&host, *profile_arn);
 
-        let mut request = client
-            .get(&url)
-            .header("x-amz-user-agent", &amz_user_agent)
-            .header("user-agent", &user_agent)
-            .header("host", &host)
-            .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close");
-
-        if let Some(token_type) = credentials.token_type_header() {
-            request = request.header("tokentype", token_type);
+        let mut body = serde_json::json!({"origin": "KIRO_CLI"});
+        if let Some(arn) = *profile_arn {
+            body["profileArn"] = serde_json::Value::String(arn.to_string());
         }
-
+        let request = cli_management_request(
+            &client,
+            credentials,
+            config,
+            token,
+            &host,
+            url,
+            "KiroControlPlaneBearerService.ListAvailableModels",
+            body,
+        );
         let response = request.send().await?;
 
         let status = response.status();
@@ -910,8 +860,8 @@ pub(crate) async fn get_available_models(
 
         if is_unsupported_kiro_version(status.as_u16(), &body_text) {
             bail!(
-                "当前 Kiro IDE 版本 ({}) 已不被上游支持，无法获取可用模型: {} {}",
-                kiro_version,
+                "当前 Kiro CLI 版本 ({}) 已不被上游支持，无法获取可用模型: {} {}",
+                config.cli_version,
                 status,
                 body_text
             );
@@ -958,7 +908,7 @@ pub(crate) async fn get_available_models(
 /// Enterprise / IAM Identity Center (IdC) 账号必须用真实 profileArn 调用流式端点；
 /// 该 ARN 既不是 BuilderID 占位符，也不在 OIDC 刷新响应里返回，只能通过本接口获取。
 ///
-/// 上游接口（AWS JSON 1.0，**与用量类的 REST GET 不同**）：
+/// 上游接口（与其他 CLI 控制面请求相同，均使用 AWS JSON 1.0）：
 /// `POST https://q.{region}.amazonaws.com/`，请求头
 /// `x-amz-target: AmazonCodeWhispererService.ListAvailableProfiles`，
 /// `Content-Type: application/x-amz-json-1.0`，Body `{"maxResults":N}`。
@@ -976,17 +926,6 @@ pub(crate) async fn list_available_profiles(
 
     let sso_region = credentials.effective_auth_region(config);
     let candidates = rest_api_region_candidates(sso_region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = USAGE_API_KIRO_VERSION;
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    let user_agent = format!(
-        "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E KiroIDE-{}-{}",
-        os_name, node_version, kiro_version, machine_id
-    );
-    let amz_user_agent = format!("aws-sdk-js/1.0.0 KiroIDE-{}-{}", kiro_version, machine_id);
-
     let client = build_client(proxy, 60, config.tls_backend)?;
 
     let mut last_error: Option<String> = None;
@@ -995,26 +934,16 @@ pub(crate) async fn list_available_profiles(
         let host = api_domain.management_host(region);
         let url = format!("https://{}/", host);
 
-        let mut request = client
-            .post(&url)
-            .header("content-type", "application/x-amz-json-1.0")
-            .header(
-                "x-amz-target",
-                "AmazonCodeWhispererService.ListAvailableProfiles",
-            )
-            .header("x-amz-user-agent", &amz_user_agent)
-            .header("user-agent", &user_agent)
-            .header("host", &host)
-            .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=1")
-            .header("Authorization", format!("Bearer {}", token))
-            .header("Connection", "close")
-            .body(r#"{"maxResults":10}"#);
-
-        if let Some(token_type) = credentials.token_type_header() {
-            request = request.header("tokentype", token_type);
-        }
-
+        let request = cli_management_request(
+            &client,
+            credentials,
+            config,
+            token,
+            &host,
+            url,
+            "AmazonCodeWhispererService.ListAvailableProfiles",
+            serde_json::json!({"maxResults": 10}),
+        );
         let response = request.send().await?;
         let status = response.status();
         let rate_limit_error = (status.as_u16() == 429)
@@ -8467,14 +8396,14 @@ mod tests {
         assert_eq!(
             usage_limits_url(host, arn),
             format!(
-                "https://q.us-east-1.amazonaws.com/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true&profileArn={}",
+                "https://q.us-east-1.amazonaws.com/?profileArn={}&origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true",
                 encoded
             )
         );
         assert_eq!(
             available_models_url(host, arn),
             format!(
-                "https://q.us-east-1.amazonaws.com/ListAvailableModels?origin=AI_EDITOR&profileArn={}",
+                "https://q.us-east-1.amazonaws.com/?origin=KIRO_CLI&profileArn={}",
                 encoded
             )
         );
@@ -8489,6 +8418,83 @@ mod tests {
                 ("eu-central-1", None),
             ]
         );
+    }
+
+    #[test]
+    fn test_cli_management_requests_match_official_wire_format() {
+        let mut config = Config::default();
+        config.system_version = "macos".into();
+        let credentials = KiroCredentials {
+            kiro_api_key: Some("ksk_test".into()),
+            profile_arn: Some("arn:aws:codewhisperer:us-east-1:123:profile/REAL".into()),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+        let host = "management.us-east-1.kiro.dev";
+        let arn = credentials.effective_profile_arn();
+        let cases = [
+            (
+                "AmazonCodeWhispererService.GetProfile",
+                format!("https://{host}/"),
+                serde_json::json!({}),
+                "codewhispererruntime",
+                "0.1.19636",
+            ),
+            (
+                "AmazonCodeWhispererService.GetUsageLimits",
+                usage_limits_url(host, arn),
+                serde_json::json!({}),
+                "codewhispererruntime",
+                "0.1.19636",
+            ),
+            (
+                "AmazonCodeWhispererService.ListAvailableProfiles",
+                format!("https://{host}/"),
+                serde_json::json!({"maxResults": 10}),
+                "codewhispererruntime",
+                "0.1.19636",
+            ),
+            (
+                "KiroControlPlaneBearerService.ListAvailableModels",
+                available_models_url(host, arn),
+                serde_json::json!({"origin": "KIRO_CLI", "profileArn": arn}),
+                "kirocontrolplanebearer",
+                "0.1.0",
+            ),
+        ];
+        for (target, url, body, api, api_version) in cases {
+            let request = cli_management_request(
+                &client,
+                &credentials,
+                &config,
+                "ksk_test",
+                host,
+                url.clone(),
+                target,
+                body.clone(),
+            )
+            .build()
+            .unwrap();
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(request.url().as_str(), url);
+            assert_eq!(request.headers()["x-amz-target"], target);
+            assert_eq!(request.headers()["content-type"], "application/x-amz-json-1.0");
+            assert_eq!(request.headers()["x-amzn-codewhisperer-optout"], "false");
+            assert_eq!(request.headers()["tokentype"], "API_KEY");
+            assert_eq!(request.headers()["amz-sdk-request"], "attempt=1; max=3");
+            assert_eq!(
+                request.headers()["user-agent"],
+                crate::kiro::endpoint::cli::cli_user_agent(&config, api, api_version)
+            );
+            assert_eq!(
+                request.headers()["x-amz-user-agent"],
+                crate::kiro::endpoint::cli::cli_x_amz_user_agent(&config, api, api_version)
+            );
+            assert_eq!(
+                request.body().and_then(|body| body.as_bytes()),
+                Some(body.to_string().as_bytes())
+            );
+        }
     }
 
     #[test]
@@ -8512,14 +8518,6 @@ mod tests {
         ));
         assert!(!is_unsupported_kiro_version(400, body));
         assert!(!is_unsupported_kiro_version(500, body));
-    }
-
-    #[test]
-    fn test_available_models_uses_effective_kiro_version_not_legacy_usage_version() {
-        let config = Config::default();
-        let ver = available_models_kiro_version(&config);
-        assert_ne!(ver, USAGE_API_KIRO_VERSION);
-        assert_eq!(ver, crate::kiro::kiro_version::effective(&config.kiro_version));
     }
 
     #[test]
@@ -8570,11 +8568,11 @@ mod tests {
         );
         assert_eq!(
             usage_limits_url(host, None),
-            "https://q.us-east-1.amazonaws.com/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
+            "https://q.us-east-1.amazonaws.com/?origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
         );
         assert_eq!(
             available_models_url(host, None),
-            "https://q.us-east-1.amazonaws.com/ListAvailableModels?origin=AI_EDITOR"
+            "https://q.us-east-1.amazonaws.com/?origin=KIRO_CLI"
         );
     }
 

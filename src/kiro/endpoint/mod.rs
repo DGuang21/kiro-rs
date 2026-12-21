@@ -589,6 +589,12 @@ mod tests {
                     .get("x-amzn-kiro-profile-arn")
                     .map(|v| v.to_str().unwrap());
                 assert_eq!(header, *expected, "{} {json}", endpoint.name());
+                if endpoint.name() == "cli" {
+                    assert_eq!(
+                        mcp.headers()["x-amz-target"],
+                        "AmazonCodeWhispererStreamingService.InvokeMCP"
+                    );
+                }
             }
         }
     }
