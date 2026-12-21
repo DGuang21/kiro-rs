@@ -288,10 +288,14 @@ fn set_origin_kiro_cli(body: &str) -> String {
                     .and_then(|v| v.as_object_mut())
                     .filter(|assistant| !assistant.contains_key("messageId"))
                 {
-                    let message_id = uuid::Uuid::new_v5(
+                    let mut message_id = uuid::Uuid::new_v5(
                         &uuid::Uuid::NAMESPACE_URL,
                         format!("kiro-rs:v2-message:{conversation_id}:{index}").as_bytes(),
-                    );
+                    )
+                    .into_bytes();
+                    // 官方使用 UUID v4；确定性生成后对齐版本位，避免重试改变历史。
+                    message_id[6] = (message_id[6] & 0x0f) | 0x40;
+                    let message_id = uuid::Uuid::from_bytes(message_id);
                     assistant.insert(
                         "messageId".to_string(),
                         serde_json::Value::String(message_id.to_string()),
@@ -368,11 +372,11 @@ mod tests {
         let second = set_origin_kiro_cli(body);
         assert_eq!(first, second);
         let value: serde_json::Value = serde_json::from_str(&first).unwrap();
-        assert!(
-            value["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"]
-                .as_str()
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-        );
+        let id = value["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap();
+        assert_eq!(id.get_version(), Some(uuid::Version::Random));
     }
 
     #[test]

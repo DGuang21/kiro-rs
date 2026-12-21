@@ -99,25 +99,35 @@ pub fn build_client_with_timeouts(
     Ok(builder.build()?)
 }
 
+fn rustls_client_config() -> anyhow::Result<rustls::ClientConfig> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 fn client_builder(
     proxy: Option<&ProxyConfig>,
     tls_backend: TlsBackend,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
-    // Keep warm HTTP/2 + TCP tunnels alive across the 5-minute AWS prompt-cache
-    // window so follow-up turns skip repeated SOCKS5 + TLS handshakes.
+    // Match the official CLI's HTTP/1.1 transport and aws-lc-rs TLS provider.
     let mut builder = Client::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_idle_timeout(Some(Duration::from_secs(300)))
         .pool_max_idle_per_host(8)
-        .http2_keep_alive_interval(Some(Duration::from_secs(20)))
-        .http2_keep_alive_timeout(Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .http2_adaptive_window(true);
+        .http1_only();
 
     match tls_backend {
         TlsBackend::Rustls => {
-            builder = builder.use_rustls_tls();
+            builder = builder.use_preconfigured_tls(rustls_client_config()?);
         }
         TlsBackend::NativeTls => {
             #[cfg(feature = "native-tls")]
@@ -395,5 +405,11 @@ mod tests {
             .await
             .expect_err("overall deadline must still cut the stream");
         assert!(err.is_timeout(), "expected a timeout, got: {err}");
+    }
+
+    #[test]
+    fn rustls_config_omits_alpn_for_cli_compatibility() {
+        let config = rustls_client_config().unwrap();
+        assert!(config.alpn_protocols.is_empty());
     }
 }

@@ -9,7 +9,7 @@ RUN pnpm run build
 
 FROM rust:1.92-alpine AS builder
 
-RUN apk add --no-cache musl-dev perl make
+RUN apk add --no-cache musl-dev perl make cmake
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./

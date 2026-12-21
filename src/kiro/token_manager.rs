@@ -620,6 +620,20 @@ fn usage_limits_url(host: &str, profile_arn: Option<&str>) -> String {
     )
 }
 
+fn usage_limits_body(profile_arn: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    if let Some(arn) = profile_arn {
+        body.insert(
+            "profileArn".to_string(),
+            serde_json::Value::String(arn.to_string()),
+        );
+    }
+    body.insert("origin".to_string(), "KIRO_CLI".into());
+    body.insert("resourceType".to_string(), "AGENTIC_REQUEST".into());
+    body.insert("isEmailRequired".to_string(), true.into());
+    serde_json::Value::Object(body)
+}
+
 fn available_models_url(host: &str, profile_arn: Option<&str>) -> String {
     format!(
         "https://{}/?origin=KIRO_CLI{}",
@@ -687,7 +701,7 @@ async fn get_usage_limits_request(
             &host,
             url,
             "AmazonCodeWhispererService.GetUsageLimits",
-            serde_json::json!({}),
+            usage_limits_body(*profile_arn),
         );
         let response = request.send().await.map_err(|e| (false, e.into()))?;
 
@@ -8407,6 +8421,15 @@ mod tests {
                 encoded
             )
         );
+        assert_eq!(
+            usage_limits_body(arn),
+            serde_json::json!({
+                "profileArn": arn,
+                "origin": "KIRO_CLI",
+                "resourceType": "AGENTIC_REQUEST",
+                "isEmailRequired": true
+            })
+        );
 
         // 每个区域端点先试带 ARN，遇到兼容性错误时回退到不带
         assert_eq!(
@@ -8443,7 +8466,7 @@ mod tests {
             (
                 "AmazonCodeWhispererService.GetUsageLimits",
                 usage_limits_url(host, arn),
-                serde_json::json!({}),
+                usage_limits_body(arn),
                 "codewhispererruntime",
                 "0.1.19636",
             ),
