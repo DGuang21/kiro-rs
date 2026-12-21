@@ -112,6 +112,12 @@ pub struct RequestContext<'a> {
     pub config: &'a Config,
     /// 对话 / MCP 上游域名（运行时值，Admin 可热修改，不读 `config.api_domain`）
     pub api_domain: ApiDomain,
+    /// 当前凭据在本次客户端请求内的稳定调用 ID。
+    pub invocation_id: &'a str,
+    /// 当前凭据已经实际发起的请求序号，从 1 开始。
+    pub attempt: usize,
+    /// 当前凭据的重试预算，用于 SDK 兼容请求头。
+    pub max_attempts: usize,
 }
 
 impl RequestContext<'_> {
@@ -119,6 +125,22 @@ impl RequestContext<'_> {
     pub fn runtime_host(&self) -> String {
         self.api_domain
             .runtime_host(self.credentials.effective_api_region(self.config))
+    }
+
+    pub fn sdk_request_header(&self) -> String {
+        let ttl = (self.attempt > 1)
+            .then_some(())
+            .and_then(|_| i64::try_from(self.config.upstream_read_timeout_secs).ok())
+            .and_then(|seconds| {
+                chrono::Utc::now()
+                    .checked_add_signed(chrono::Duration::seconds(seconds))
+            })
+            .map(|time| format!("ttl={}; ", time.format("%Y%m%dT%H%M%SZ")))
+            .unwrap_or_default();
+        format!(
+            "{}attempt={}; max={}",
+            ttl, self.attempt, self.max_attempts
+        )
     }
 }
 
@@ -129,10 +151,8 @@ impl RequestContext<'_> {
 ///
 /// 两类语义都是「该凭据当前计费周期内不能再用」，处理方式一致：
 /// 立刻禁用凭据并故障转移到下一个可用凭据。
-const QUOTA_EXHAUSTED_REASONS: &[&str] = &[
-    "MONTHLY_REQUEST_COUNT",
-    "OVERAGE_REQUEST_LIMIT_EXCEEDED",
-];
+const QUOTA_EXHAUSTED_REASONS: &[&str] =
+    &["MONTHLY_REQUEST_COUNT", "OVERAGE_REQUEST_LIMIT_EXCEEDED"];
 
 /// 默认的"请求额度耗尽"判断逻辑
 ///
@@ -190,8 +210,7 @@ pub fn default_is_account_rate_limited(body: &str) -> bool {
         .trim();
     let message_lower = message.to_ascii_lowercase();
 
-    (message_lower.contains("suspicious activity")
-        && message_lower.contains("temporary limits"))
+    (message_lower.contains("suspicious activity") && message_lower.contains("temporary limits"))
         || message_lower.contains("5-minute credit limit exceeded")
         || message_lower.trim_end_matches('.')
             == "too many requests, please wait before trying again"
@@ -346,6 +365,9 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                invocation_id: "test-invocation",
+                attempt: 1,
+                max_attempts: 3,
             };
             let host = format!("q.{expected_region}.amazonaws.com");
 
@@ -415,6 +437,9 @@ mod tests {
                     machine_id: "test-machine",
                     config: &config,
                     api_domain: domain,
+                    invocation_id: "test-invocation",
+                    attempt: 1,
+                    max_attempts: 3,
                 };
                 for endpoint in endpoints {
                     let body = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"origin":"AI_EDITOR","content":"hello"}},"agentContinuationId":"test","history":[{"userInputMessage":{"modelId":"test","origin":"AI_EDITOR"}}]}}"#;
@@ -481,7 +506,8 @@ mod tests {
     fn test_api_domain_kiro_switches_api_and_mcp_host() {
         let client = reqwest::Client::new();
         let endpoints: [&dyn KiroEndpoint; 2] = [&IdeEndpoint::new(), &CliEndpoint::new()];
-        let credentials: KiroCredentials = serde_json::from_str(r#"{"region":"eu-central-1"}"#).unwrap();
+        let credentials: KiroCredentials =
+            serde_json::from_str(r#"{"region":"eu-central-1"}"#).unwrap();
         let config: Config = serde_json::from_str(r#"{"apiDomain":"kiro"}"#).unwrap();
         assert_eq!(config.api_domain, crate::model::config::ApiDomain::Kiro);
         let ctx = RequestContext {
@@ -490,6 +516,9 @@ mod tests {
             machine_id: "test-machine",
             config: &config,
             api_domain: config.api_domain,
+            invocation_id: "test-invocation",
+            attempt: 1,
+            max_attempts: 3,
         };
         let host = "runtime.eu-central-1.kiro.dev";
 
@@ -513,7 +542,10 @@ mod tests {
     #[test]
     fn test_api_domain_defaults_to_amazonaws() {
         let config: Config = serde_json::from_str("{}").unwrap();
-        assert_eq!(config.api_domain, crate::model::config::ApiDomain::Amazonaws);
+        assert_eq!(
+            config.api_domain,
+            crate::model::config::ApiDomain::Amazonaws
+        );
         assert_eq!(
             serde_json::to_value(&config).unwrap()["apiDomain"],
             serde_json::json!("amazonaws")
@@ -527,7 +559,10 @@ mod tests {
         let placeholder = crate::kiro::model::credentials::BUILDER_ID_PROFILE_ARN;
         let config = Config::default();
         let cases = [
-            (format!(r#"{{"authMethod":"idc","profileArn":"{placeholder}"}}"#), Some(placeholder)),
+            (
+                format!(r#"{{"authMethod":"idc","profileArn":"{placeholder}"}}"#),
+                Some(placeholder),
+            ),
             (r#"{"authMethod":"idc"}"#.to_string(), Some(placeholder)),
             (r#"{"kiroApiKey":"k"}"#.to_string(), None),
         ];
@@ -540,6 +575,9 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                invocation_id: "test-invocation",
+                attempt: 1,
+                max_attempts: 3,
             };
             for endpoint in endpoints {
                 let mcp = endpoint
@@ -589,8 +627,7 @@ mod tests {
     fn test_default_quota_exhausted_substring_does_not_false_match() {
         // 关键字出现在普通字段而非 reason 字段：仍然命中（向后兼容旧行为）
         // 但 reason 字段是其他值时应严格不命中
-        let body =
-            r#"{"message":"some text MONTHLY_REQUEST_COUNT-like phrase","reason":"OTHER"}"#;
+        let body = r#"{"message":"some text MONTHLY_REQUEST_COUNT-like phrase","reason":"OTHER"}"#;
         assert!(!default_is_monthly_request_limit(body));
     }
 
@@ -612,7 +649,8 @@ mod tests {
         assert!(default_is_account_suspended(new_format));
 
         // 嵌套 reason: /error/reason
-        let nested_reason = r#"{"error":{"message":"Account suspended","reason":"TEMPORARILY_SUSPENDED"}}"#;
+        let nested_reason =
+            r#"{"error":{"message":"Account suspended","reason":"TEMPORARILY_SUSPENDED"}}"#;
         assert!(default_is_account_suspended(nested_reason));
 
         // 大小写不敏感
@@ -709,7 +747,9 @@ mod tests {
         assert!(!default_is_client_validation_error(
             r#"{"message":"Internal server error"}"#
         ));
-        assert!(!default_is_client_validation_error("connection reset by peer"));
+        assert!(!default_is_client_validation_error(
+            "connection reset by peer"
+        ));
         // 关键回归：reason 关键词偶然出现在普通字段，但真实 reason 是别的值 —— 不应命中
         // （否则会把一个本可重试恢复的真实上游故障误杀）
         assert!(!default_is_client_validation_error(

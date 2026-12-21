@@ -123,6 +123,10 @@ pub struct Config {
     #[serde(default = "default_kiro_version")]
     pub kiro_version: String,
 
+    /// CLI endpoint 使用的官方 Kiro CLI 版本，与 IDE 版本独立配置。
+    #[serde(default = "default_cli_version")]
+    pub cli_version: String,
+
     #[serde(default)]
     pub machine_id: Option<String>,
 
@@ -397,7 +401,7 @@ pub struct Config {
     #[serde(default)]
     pub native_reasoning_history_enabled: bool,
 
-    /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "ide"）
+    /// 默认端点名称（凭据未显式指定 endpoint 时使用，默认 "cli"）
     #[serde(default = "default_endpoint")]
     pub default_endpoint: String,
 
@@ -516,6 +520,10 @@ fn default_region() -> String {
 
 fn default_kiro_version() -> String {
     "2.3.0".to_string()
+}
+
+fn default_cli_version() -> String {
+    "3.13.0".to_string()
 }
 
 fn default_system_version() -> String {
@@ -638,7 +646,7 @@ fn default_tool_compatibility_mode() -> ToolCompatibilityMode {
 }
 
 fn default_endpoint() -> String {
-    crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME.to_string()
+    crate::kiro::endpoint::cli::CLI_ENDPOINT_NAME.to_string()
 }
 
 fn default_trace_enabled() -> bool {
@@ -662,6 +670,7 @@ impl Default for Config {
             auth_region: None,
             api_region: None,
             kiro_version: default_kiro_version(),
+            cli_version: default_cli_version(),
             machine_id: None,
             api_key: None,
             system_version: default_system_version(),
@@ -781,8 +790,17 @@ impl Config {
         }
 
         let content = fs::read_to_string(path)?;
-        let mut config: Config = serde_json::from_str(&content)?;
+        let raw: serde_json::Value = serde_json::from_str(&content)?;
+        let migrate_legacy_endpoint = match raw.get("defaultEndpoint").and_then(|v| v.as_str()) {
+            None | Some(crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME) => true,
+            _ => false,
+        };
+        let mut config: Config = serde_json::from_value(raw)?;
         config.config_path = Some(path.to_path_buf());
+        if migrate_legacy_endpoint {
+            config.default_endpoint = default_endpoint();
+            config.save()?;
+        }
 
         // 用户手工把字符串字段清空（如 `"updateAutoApplyTime": ""`）时，serde 默认值不会
         // 介入；这里把"看起来像空"的关键字段回退到默认值，避免后续业务用到
@@ -816,6 +834,43 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn cli_endpoint_and_version_are_the_defaults() {
+        for config in [Config::default(), serde_json::from_str("{}").unwrap()] {
+            assert_eq!(config.default_endpoint, "cli");
+            assert_eq!(config.cli_version, "3.13.0");
+        }
+    }
+
+    #[test]
+    fn legacy_default_endpoint_is_migrated_and_persisted() {
+        for content in [r#"{"defaultEndpoint":"ide"}"#, "{}"] {
+            let path = std::env::temp_dir().join(format!(
+                "kiro-rs-endpoint-migration-{}.json",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::write(&path, content).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.default_endpoint, "cli");
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(persisted["defaultEndpoint"], "cli");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn custom_default_endpoint_is_not_rewritten() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro-rs-endpoint-custom-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, r#"{"defaultEndpoint":"custom"}"#).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.default_endpoint, "custom");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn tool_mode_defaults_to_raw_without_overriding_explicit_compatibility() {

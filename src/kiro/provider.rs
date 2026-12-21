@@ -420,6 +420,8 @@ impl KiroProvider {
         let mut last_error: Option<anyhow::Error> = None;
         let mut force_refreshed: HashSet<u64> = HashSet::new();
         let mut attempts_per_credential: HashMap<u64, usize> = HashMap::new();
+        let mut sent_attempts_per_credential: HashMap<u64, usize> = HashMap::new();
+        let mut invocation_ids: HashMap<u64, String> = HashMap::new();
         let mut exhausted: HashSet<u64> = HashSet::new();
         let mut retry_current_credential: Option<u64> = None;
 
@@ -490,6 +492,16 @@ impl KiroProvider {
 
             let config = self.token_manager.config();
             let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
+            let credential_attempt = sent_attempts_per_credential
+                .get(&ctx.id)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            sent_attempts_per_credential.insert(ctx.id, credential_attempt);
+            let invocation_id = invocation_ids
+                .entry(ctx.id)
+                .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone();
 
             let endpoint = match self.endpoint_for(&ctx.credentials) {
                 Ok(e) => e,
@@ -525,6 +537,9 @@ impl KiroProvider {
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                invocation_id: &invocation_id,
+                attempt: credential_attempt,
+                max_attempts: max_retries_per_credential,
             };
 
             let url = endpoint.mcp_url(&rctx);
@@ -952,6 +967,8 @@ impl KiroProvider {
         let mut force_refreshed: HashSet<u64> = HashSet::new();
         // 本次请求内每个凭据已消耗的尝试次数，以及已用尽配额被排除的凭据。
         let mut attempts_per_credential: HashMap<u64, usize> = HashMap::new();
+        let mut sent_attempts_per_credential: HashMap<u64, usize> = HashMap::new();
+        let mut invocation_ids: HashMap<u64, String> = HashMap::new();
         let mut exhausted: HashSet<u64> = HashSet::new();
         let mut retry_current_credential: Option<u64> = None;
         let api_type = if is_stream { "流式" } else { "非流式" };
@@ -1058,6 +1075,16 @@ impl KiroProvider {
 
             let config = self.token_manager.config();
             let machine_id = machine_id::generate_from_credentials(&ctx.credentials, config);
+            let credential_attempt = sent_attempts_per_credential
+                .get(&ctx.id)
+                .copied()
+                .unwrap_or(0)
+                + 1;
+            sent_attempts_per_credential.insert(ctx.id, credential_attempt);
+            let invocation_id = invocation_ids
+                .entry(ctx.id)
+                .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                .clone();
 
             let endpoint = match self.endpoint_for(&ctx.credentials) {
                 Ok(e) => e,
@@ -1092,6 +1119,9 @@ impl KiroProvider {
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                invocation_id: &invocation_id,
+                attempt: credential_attempt,
+                max_attempts: max_retries_per_credential,
             };
 
             let url = endpoint.api_url(&rctx);
@@ -2134,6 +2164,12 @@ mod retry_integration_tests {
             ctx: &RequestContext<'_>,
         ) -> reqwest::RequestBuilder {
             req.header("x-test-credential", ctx.credentials.id.unwrap())
+                .header("amz-sdk-invocation-id", ctx.invocation_id)
+                .header("amz-sdk-request", ctx.sdk_request_header())
+                .header(
+                    "x-amzn-kiro-attempt",
+                    format!("{};max={}", ctx.attempt, ctx.max_attempts),
+                )
         }
         fn decorate_mcp(
             &self,
@@ -2151,6 +2187,7 @@ mod retry_integration_tests {
     struct Responses {
         queue: VecDeque<(StatusCode, &'static str)>,
         credential_ids: Vec<u64>,
+        request_metadata: Vec<(u64, String, String, String, String)>,
     }
     struct MockServer {
         responses: Arc<Mutex<Responses>>,
@@ -2169,19 +2206,33 @@ mod retry_integration_tests {
         let responses = Arc::new(Mutex::new(Responses {
             queue: queue.into(),
             credential_ids: vec![],
+            request_metadata: vec![],
         }));
         async fn respond(
             State(state): State<Arc<Mutex<Responses>>>,
             headers: HeaderMap,
         ) -> (StatusCode, &'static str) {
             let mut state = state.lock();
-            state.credential_ids.push(
-                headers["x-test-credential"]
-                    .to_str()
-                    .unwrap()
-                    .parse()
-                    .unwrap(),
-            );
+            let credential_id = headers["x-test-credential"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            state.credential_ids.push(credential_id);
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            state.request_metadata.push((
+                credential_id,
+                header("amz-sdk-invocation-id"),
+                header("amz-sdk-request"),
+                header("x-amzn-kiro-attempt"),
+                header("accept-encoding"),
+            ));
             state.queue.pop_front().unwrap_or((StatusCode::OK, "ok"))
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2247,6 +2298,15 @@ mod retry_integration_tests {
         let ids = server.responses.lock().credential_ids.clone();
         assert_eq!(ids.len(), 2);
         assert_eq!(ids[0], ids[1], "capacity 限流不得换号");
+        let metadata = server.responses.lock().request_metadata.clone();
+        assert_eq!(metadata[0].1, metadata[1].1, "同账号重试必须复用调用 ID");
+        assert_eq!(metadata[0].2, "attempt=1; max=3");
+        assert!(metadata[1].2.starts_with("ttl="));
+        assert!(metadata[1].2.ends_with("; attempt=2; max=3"));
+        assert_eq!(metadata[0].3, "1;max=3");
+        assert_eq!(metadata[1].3, "2;max=3");
+        assert_eq!(metadata[0].4, "gzip");
+        assert_eq!(metadata[1].4, "gzip");
         assert_eq!(provider.token_manager.snapshot().active_concurrency, 1);
         assert_eq!(result.response.text().await.unwrap(), "ok");
         drop(result._in_flight);
@@ -2268,6 +2328,12 @@ mod retry_integration_tests {
         let result = provider.call_api(REQUEST, None, None).await.unwrap();
         assert_eq!(server.responses.lock().credential_ids, vec![1, 2]);
         assert_eq!(result.credential_id, 2);
+        let metadata = server.responses.lock().request_metadata.clone();
+        assert_ne!(metadata[0].1, metadata[1].1, "换账号后开始新的调用 ID");
+        assert_eq!(metadata[0].2, "attempt=1; max=3");
+        assert_eq!(metadata[1].2, "attempt=1; max=3");
+        assert_eq!(metadata[0].3, "1;max=3");
+        assert_eq!(metadata[1].3, "1;max=3");
         drop(result);
         assert_eq!(provider.token_manager.snapshot().active_concurrency, 0);
     }

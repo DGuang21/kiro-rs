@@ -10,7 +10,6 @@
 //! 请求头使用 aws-sdk-js User-Agent 标识。请求体会在根对象上注入 `profileArn`。
 
 use reqwest::RequestBuilder;
-use uuid::Uuid;
 
 use super::{KiroEndpoint, RequestContext};
 use crate::kiro::kiro_version;
@@ -75,8 +74,8 @@ impl KiroEndpoint for IdeEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("amz-sdk-request", ctx.sdk_request_header())
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         if let Some(token_type) = ctx.credentials.token_type_header() {
@@ -90,8 +89,8 @@ impl KiroEndpoint for IdeEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("amz-sdk-request", ctx.sdk_request_header())
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         // 上游 MCP 同样强制要求 profileArn（缺失 → 400 profileArn is required），

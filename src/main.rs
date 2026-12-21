@@ -602,7 +602,7 @@ fn ensure_config_files(config_path: &str, credentials_path: &str) {
             "adminApiKey": admin_api_key,
             "region": "us-east-1",
             "tlsBackend": "rustls",
-            "defaultEndpoint": "ide"
+            "defaultEndpoint": "cli"
         });
         match serde_json::to_string_pretty(&default)
             .map_err(anyhow::Error::from)

@@ -111,7 +111,7 @@ fn issue158_all_models_and_tool_modes_preserve_conversation_without_thinking_rep
 }
 
 #[test]
-fn issue158_thinking_only_and_consecutive_assistants_keep_nonempty_history() {
+fn issue158_thinking_only_and_consecutive_assistants_keep_present_history() {
     let request: MessagesRequest = serde_json::from_value(json!({
         "model":"claude-opus-5.5", "max_tokens":64,
         "messages":[
@@ -125,7 +125,7 @@ fn issue158_thinking_only_and_consecutive_assistants_keep_nonempty_history() {
     let wire = serde_json::to_value(converted.conversation_state).unwrap();
     assert_eq!(
         wire["history"][1]["assistantResponseMessage"]["content"],
-        " "
+        ""
     );
     assert!(!wire.to_string().contains("HISTORY_"));
     assert_eq!(

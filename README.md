@@ -50,7 +50,7 @@ Telegram 讨论群组：[kiro.rs](https://t.me/+SXAjVkZDWFUyMWVl)
 - **故障转移**：凭据失败、额度用尽、账号级 429 限流冷却、token 失效强制刷新。
 - **profileArn 策略**：流式端点与 MCP（WebSearch）按账号类型注入真实 ARN 或 Builder ID 占位 ARN；用量类调用跳过占位 ARN。
 - **可切换上游域名**：对话 / MCP 可发往 `q.{region}.amazonaws.com`（默认）或新版 Kiro 客户端使用的 `runtime.{region}.kiro.dev`，Admin 面板热切换。
-- **端点抽象**：按凭据选择 `ide` 或 `cli` endpoint。
+- **端点抽象**：按凭据选择 `ide` 或 `cli` endpoint，全局默认使用 `cli`。
 - **工具调用**：支持 `tool_use` / `tool_result` 配对、工具名缩短与反向映射。
 - **Thinking / Reasoning 兼容**：支持 `thinking.type=enabled` / `adaptive`、Claude Code 默认 thinking 请求、Kiro 原生 `reasoningContentEvent` 到 Anthropic thinking / signature / redacted thinking 事件的转换。
 - **WebSearch**：支持纯 `web_search` 请求和混合工具场景下的本地 agentic web_search loop。
@@ -112,7 +112,7 @@ docker compose logs --tail=200 kiro-rs
   "adminApiKey": "sk-admin-...",
   "region": "us-east-1",
   "tlsBackend": "rustls",
-  "defaultEndpoint": "ide"
+  "defaultEndpoint": "cli"
 }
 ```
 
@@ -354,7 +354,7 @@ Admin API 鉴权同样支持：
   "adminApiKey": "sk-admin-change-me",
   "region": "us-east-1",
   "tlsBackend": "rustls",
-  "defaultEndpoint": "ide"
+  "defaultEndpoint": "cli"
 }
 ```
 
@@ -370,7 +370,8 @@ Admin API 鉴权同样支持：
 | `region` | `us-east-1` | 全局默认 Region |
 | `authRegion` | 无 | token 刷新用 Region，未配置时回退 `region` |
 | `apiRegion` | 无 | Kiro API 请求用 Region，未配置时回退 `region` |
-| `defaultEndpoint` | `ide` | 凭据未指定 endpoint 时使用的端点 |
+| `defaultEndpoint` | `cli` | 凭据未指定 endpoint 时使用的端点；旧配置缺失该字段或设为 `ide` 时自动迁移为 `cli` |
+| `cliVersion` | `3.13.0` | CLI endpoint 的 `appVersion`，与 IDE 版本独立配置 |
 | `apiDomain` | `amazonaws` | 对话 / MCP 上游域名：`amazonaws` → `q.{region}.amazonaws.com`，`kiro` → `runtime.{region}.kiro.dev`。见[上游域名](#api-domain) |
 | `tlsBackend` | `rustls` | `rustls` 或 `native-tls` |
 | `proxyUrl` | 无 | 全局代理，支持 `http://`、`https://`、`socks5://` |

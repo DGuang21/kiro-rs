@@ -225,7 +225,7 @@ pub struct UpstreamConfig {
     #[serde(default)]
     pub schedule: PurchaseSchedule,
     /// 入库凭据使用的端点（如 cli / ide）；留空回退全局 defaultEndpoint。
-    /// ksk key 通常走 cli，而全局默认多为 ide，故按上游指定更稳。
+    /// 全局默认已使用 cli；仅在需要兼容特定 IDE 凭据时显式指定 ide。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
     /// 自动入库时给凭据打的分组

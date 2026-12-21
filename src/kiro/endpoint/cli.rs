@@ -9,7 +9,6 @@
 //! 适用于使用 `ksk_` 前缀 API Key 的凭据。
 
 use reqwest::RequestBuilder;
-use uuid::Uuid;
 
 use super::{KiroEndpoint, RequestContext};
 
@@ -28,15 +27,14 @@ impl CliEndpoint {
 
     fn user_agent(&self, ctx: &RequestContext<'_>) -> String {
         format!(
-            "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.14474 os/{} lang/rust/1.92.0 md/appVersion-{} app/AmazonQ-For-CLI",
-            ctx.config.system_version,
-            ctx.config.kiro_version,
+            "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/{} lang/rust/1.94.1 md/appVersion-{} app/AmazonQ-For-CLI",
+            ctx.config.system_version, ctx.config.cli_version,
         )
     }
 
     fn x_amz_user_agent(&self, ctx: &RequestContext<'_>) -> String {
         format!(
-            "aws-sdk-rust/1.3.15 ua/2.1 api/codewhispererstreaming/0.1.14474 os/{} lang/rust/1.92.0 m/F app/AmazonQ-For-CLI",
+            "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/{} lang/rust/1.94.1 m/F app/AmazonQ-For-CLI",
             ctx.config.system_version,
         )
     }
@@ -75,8 +73,12 @@ impl KiroEndpoint for CliEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("amz-sdk-request", ctx.sdk_request_header())
+            .header(
+                "x-amzn-kiro-attempt",
+                format!("{};max={}", ctx.attempt, ctx.max_attempts),
+            )
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         if let Some(token_type) = ctx.credentials.token_type_header() {
@@ -90,8 +92,12 @@ impl KiroEndpoint for CliEndpoint {
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
             .header("user-agent", self.user_agent(ctx))
             .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", Uuid::new_v4().to_string())
-            .header("amz-sdk-request", "attempt=1; max=3")
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("amz-sdk-request", ctx.sdk_request_header())
+            .header(
+                "x-amzn-kiro-attempt",
+                format!("{};max={}", ctx.attempt, ctx.max_attempts),
+            )
             .header("Authorization", format!("Bearer {}", ctx.token));
 
         // 上游 MCP 同样强制要求 profileArn（缺失 → 400 profileArn is required），
@@ -107,17 +113,136 @@ impl KiroEndpoint for CliEndpoint {
 
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
         // OAuth 凭据走 CLI 协议时上游要求 profileArn；API Key 凭据 streaming_profile_arn() 为 None，不注入
-        super::ide::inject_profile_arn(
-            &set_origin_kiro_cli(body),
+        set_origin_kiro_cli(&super::ide::inject_profile_arn(
+            body,
             ctx.credentials.streaming_profile_arn().as_deref(),
-        )
+        ))
     }
+}
+
+fn order_object(object: &mut serde_json::Map<String, serde_json::Value>, keys: &[&str]) {
+    let mut remaining = std::mem::take(object);
+    for key in keys {
+        if let Some(value) = remaining.remove(*key) {
+            object.insert((*key).to_string(), value);
+        }
+    }
+    object.extend(remaining);
+}
+
+fn order_context(context: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(results) = context
+        .get_mut("toolResults")
+        .and_then(|value| value.as_array_mut())
+    {
+        for result in results.iter_mut().filter_map(|value| value.as_object_mut()) {
+            order_object(result, &["toolUseId", "content", "status", "isError"]);
+        }
+    }
+    if let Some(tools) = context
+        .get_mut("tools")
+        .and_then(|value| value.as_array_mut())
+    {
+        for tool in tools.iter_mut() {
+            if let Some(specification) = tool
+                .get_mut("toolSpecification")
+                .and_then(|value| value.as_object_mut())
+            {
+                order_object(specification, &["inputSchema", "name", "description"]);
+            }
+        }
+    }
+    order_object(context, &["envState", "toolResults", "tools"]);
+}
+
+fn order_v2_json(json: &mut serde_json::Value) {
+    let Some(root) = json.as_object_mut() else {
+        return;
+    };
+    if let Some(state) = root
+        .get_mut("conversationState")
+        .and_then(|value| value.as_object_mut())
+    {
+        if let Some(user) = state
+            .get_mut("currentMessage")
+            .and_then(|value| value.get_mut("userInputMessage"))
+            .and_then(|value| value.as_object_mut())
+        {
+            if let Some(context) = user
+                .get_mut("userInputMessageContext")
+                .and_then(|value| value.as_object_mut())
+            {
+                order_context(context);
+            }
+            order_object(
+                user,
+                &[
+                    "content",
+                    "userInputMessageContext",
+                    "origin",
+                    "images",
+                    "modelId",
+                ],
+            );
+        }
+        if let Some(history) = state
+            .get_mut("history")
+            .and_then(|value| value.as_array_mut())
+        {
+            for message in history {
+                if let Some(user) = message
+                    .get_mut("userInputMessage")
+                    .and_then(|value| value.as_object_mut())
+                {
+                    if let Some(context) = user
+                        .get_mut("userInputMessageContext")
+                        .and_then(|value| value.as_object_mut())
+                    {
+                        order_context(context);
+                    }
+                    order_object(
+                        user,
+                        &["content", "userInputMessageContext", "origin", "images"],
+                    );
+                }
+                if let Some(assistant) = message
+                    .get_mut("assistantResponseMessage")
+                    .and_then(|value| value.as_object_mut())
+                {
+                    order_object(
+                        assistant,
+                        &["messageId", "content", "toolUses", "reasoningContent"],
+                    );
+                }
+            }
+        }
+        order_object(
+            state,
+            &[
+                "conversationId",
+                "history",
+                "currentMessage",
+                "chatTriggerType",
+                "agentTaskType",
+            ],
+        );
+    }
+    order_object(
+        root,
+        &[
+            "conversationState",
+            "profileArn",
+            "additionalModelRequestFields",
+        ],
+    );
 }
 
 /// 将请求体转换为 KIRO_CLI 格式：
 /// 1. 所有 "AI_EDITOR" origin 替换为 "KIRO_CLI"
 /// 2. 移除 conversationState.agentContinuationId（Kiro CLI 不发送此字段）
-/// 3. 移除 history 中用户消息的 modelId（Kiro CLI 不在历史消息里发送此字段）
+/// 3. 移除 history 中用户消息的 modelId（Kiro CLI V2 不在历史消息里发送此字段）
+/// 4. 为 history 中缺少 messageId 的 assistant 消息生成稳定 ID
+/// 5. 按官方 V2 的 Smithy 序列化顺序排列已知字段
 fn set_origin_kiro_cli(body: &str) -> String {
     let body = body.replace("\"origin\":\"AI_EDITOR\"", "\"origin\":\"KIRO_CLI\"");
 
@@ -125,27 +250,86 @@ fn set_origin_kiro_cli(body: &str) -> String {
         return body;
     };
 
-    if let Some(state) = json.get_mut("conversationState").and_then(|v| v.as_object_mut()) {
+    if let Some(state) = json
+        .get_mut("conversationState")
+        .and_then(|v| v.as_object_mut())
+    {
         state.remove("agentContinuationId");
 
+        let conversation_id = state
+            .get("conversationId")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
         if let Some(history) = state.get_mut("history").and_then(|v| v.as_array_mut()) {
-            for msg in history.iter_mut() {
+            for (index, msg) in history.iter_mut().enumerate() {
                 if let Some(user_input) = msg
                     .get_mut("userInputMessage")
                     .and_then(|v| v.as_object_mut())
                 {
                     user_input.remove("modelId");
                 }
+                if let Some(assistant) = msg
+                    .get_mut("assistantResponseMessage")
+                    .and_then(|v| v.as_object_mut())
+                    .filter(|assistant| !assistant.contains_key("messageId"))
+                {
+                    let message_id = uuid::Uuid::new_v5(
+                        &uuid::Uuid::NAMESPACE_URL,
+                        format!("kiro-rs:v2-message:{conversation_id}:{index}").as_bytes(),
+                    );
+                    assistant.insert(
+                        "messageId".to_string(),
+                        serde_json::Value::String(message_id.to_string()),
+                    );
+                }
             }
         }
     }
 
+    order_v2_json(&mut json);
     serde_json::to_string(&json).unwrap_or(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cli_headers_match_official_v2() {
+        let credentials = crate::kiro::model::credentials::KiroCredentials {
+            kiro_api_key: Some("ksk_test".into()),
+            ..Default::default()
+        };
+        let mut config = crate::model::config::Config::default();
+        config.system_version = "macos".into();
+        let ctx = RequestContext {
+            credentials: &credentials,
+            token: "ksk_test",
+            machine_id: "machine",
+            config: &config,
+            api_domain: config.api_domain,
+            invocation_id: "invocation",
+            attempt: 2,
+            max_attempts: 3,
+        };
+        let request = CliEndpoint::new()
+            .decorate_api(
+                reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/"),
+                &ctx,
+            )
+            .build()
+            .unwrap();
+        assert_eq!(
+            request.headers()["user-agent"],
+            "aws-sdk-rust/1.6.0 ua/2.1 api/codewhispererstreaming/0.1.19636 os/macos lang/rust/1.94.1 md/appVersion-3.13.0 app/AmazonQ-For-CLI"
+        );
+        assert_eq!(request.headers()["amz-sdk-invocation-id"], "invocation");
+        let request_metadata = request.headers()["amz-sdk-request"].to_str().unwrap();
+        assert!(request_metadata.starts_with("ttl="));
+        assert!(request_metadata.ends_with("; attempt=2; max=3"));
+        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "2;max=3");
+    }
 
     #[test]
     fn test_set_origin_kiro_cli_current_message() {
@@ -161,6 +345,29 @@ mod tests {
         let result = set_origin_kiro_cli(body);
         assert!(!result.contains("\"origin\":\"AI_EDITOR\""));
         assert_eq!(result.matches("\"origin\":\"KIRO_CLI\"").count(), 3);
+    }
+
+    #[test]
+    fn test_cli_history_message_id_is_stable() {
+        let body = r#"{"conversationState":{"conversationId":"c1","history":[{"assistantResponseMessage":{"content":""}}],"currentMessage":{"userInputMessage":{"content":"next","origin":"AI_EDITOR"}}}}"#;
+        let first = set_origin_kiro_cli(body);
+        let second = set_origin_kiro_cli(body);
+        assert_eq!(first, second);
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert!(
+            value["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"]
+                .as_str()
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        );
+    }
+
+    #[test]
+    fn test_cli_v2_field_order() {
+        let body = r#"{"conversationState":{"agentTaskType":"vibe","currentMessage":{"userInputMessage":{"modelId":"m","origin":"AI_EDITOR","content":"hi"}},"chatTriggerType":"MANUAL","conversationId":"c1"}}"#;
+        assert_eq!(
+            set_origin_kiro_cli(body),
+            r#"{"conversationState":{"conversationId":"c1","currentMessage":{"userInputMessage":{"content":"hi","origin":"KIRO_CLI","modelId":"m"}},"chatTriggerType":"MANUAL","agentTaskType":"vibe"}}"#
+        );
     }
 
     #[test]
