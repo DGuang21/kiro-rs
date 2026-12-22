@@ -44,7 +44,7 @@ use super::converter::{
 };
 use super::handlers::{
     RequestTracer, TraceUsage, UsageRecordHook, UsageSource, last_attempt_outcome,
-    map_provider_error,
+    log_upstream_refusal, map_provider_error,
 };
 use super::stream::{CompletedToolUse, REFUSAL_STOP_REASON, SseEvent};
 use super::types::{ErrorResponse, Message, MessagesRequest};
@@ -356,10 +356,6 @@ async fn decode_round(
                         provider_token_usage = Some(usage.sanitized());
                     }
                     if let Some(info) = metadata.content_filter_refusal_info() {
-                        tracing::warn!(
-                            "上游内容过滤拒答: {}",
-                            crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
-                        );
                         stop_reason_override = Some(REFUSAL_STOP_REASON.to_string());
                         refusal_info = Some(info);
                     }
@@ -597,6 +593,9 @@ async fn run_round(
         tracer,
     )
     .await;
+    if let Some(refusal) = &outcome.refusal_info {
+        log_upstream_refusal(credential_id, &payload.model, tracer.trace_id(), refusal);
+    }
     // Carry the declared tool schemas so the flush step runs the shared `<invoke>` text
     // fault tolerance with the same rules as the streaming path (H2).
     outcome.invoke_tool_schemas = invoke_tool_schemas;

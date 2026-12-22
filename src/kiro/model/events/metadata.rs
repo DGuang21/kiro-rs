@@ -70,6 +70,15 @@ impl TokenUsage {
 
 /// 上游内容过滤拦截时 `metadataEvent.stopReason` 的取值。
 pub const CONTENT_FILTERED_STOP_REASON: &str = "CONTENT_FILTERED";
+pub const MODEL_ACCESS_RESTRICTED: &str = "MODEL_ACCESS_RESTRICTED";
+
+pub fn is_model_access_restricted(refusal: &Refusal) -> bool {
+    refusal.explanation.as_deref().is_some_and(|explanation| {
+        explanation
+            .to_ascii_lowercase()
+            .contains("access to this model is restricted")
+    })
+}
 
 /// `metadataEvent.stopDetails.refusal`：上游拒答的分类与说明。
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -264,6 +273,20 @@ mod tests {
                 "explanation": "cannot continue"
             }))
         );
+    }
+
+    #[test]
+    fn model_access_restriction_is_distinguished_from_content_refusal() {
+        let restricted = Refusal {
+            category: None,
+            explanation: Some("Your access to this model is restricted. You can continue using other available models.".to_string()),
+        };
+        assert!(is_model_access_restricted(&restricted));
+        let content = Refusal {
+            category: Some("CYBER".to_string()),
+            explanation: Some("cannot continue".to_string()),
+        };
+        assert!(!is_model_access_restricted(&content));
     }
 
     #[test]

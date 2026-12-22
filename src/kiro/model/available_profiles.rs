@@ -18,9 +18,8 @@ pub struct ListAvailableProfilesResponse {
     #[serde(default, deserialize_with = "super::null_vec")]
     pub profiles: Vec<AvailableProfile>,
 
-    /// 分页 token（本项目只取第一个 profile，通常无需翻页）
+    /// 分页 token
     #[serde(default)]
-    #[allow(dead_code)]
     pub next_token: Option<String>,
 }
 

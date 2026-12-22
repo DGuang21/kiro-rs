@@ -120,6 +120,8 @@ pub struct RequestContext<'a> {
     pub attempt: usize,
     /// 当前凭据的重试预算，用于 SDK 兼容请求头。
     pub max_attempts: usize,
+    /// 是否存在 system 引导对之前的真实历史回合。
+    pub has_conversation_history: bool,
 }
 
 impl RequestContext<'_> {
@@ -371,6 +373,7 @@ mod tests {
                 invocation_id: "test-invocation",
                 attempt: 1,
                 max_attempts: 3,
+                has_conversation_history: false,
             };
             let host = format!("q.{expected_region}.amazonaws.com");
 
@@ -396,7 +399,12 @@ mod tests {
                     .decorate_mcp(client.post(endpoint.mcp_url(&ctx)), &ctx)
                     .build()
                     .unwrap();
-                assert_eq!(mcp.url().as_str(), format!("https://{host}/mcp"));
+                let mcp_path = match endpoint.name() {
+                    "ide" => "/mcp",
+                    "cli" => "/",
+                    name => panic!("unexpected endpoint: {name}"),
+                };
+                assert_eq!(mcp.url().as_str(), format!("https://{host}{mcp_path}"));
                 assert_eq!(mcp.headers()["host"].to_str().unwrap(), host);
             }
         }
@@ -444,6 +452,7 @@ mod tests {
                     invocation_id: "test-invocation",
                     attempt: 1,
                     max_attempts: 3,
+                    has_conversation_history: false,
                 };
                 for endpoint in endpoints {
                     let body = r#"{"conversationState":{"currentMessage":{"userInputMessage":{"origin":"AI_EDITOR","content":"hello"}},"agentContinuationId":"test","history":[{"userInputMessage":{"modelId":"test","origin":"AI_EDITOR"}}]}}"#;
@@ -524,6 +533,7 @@ mod tests {
             invocation_id: "test-invocation",
             attempt: 1,
             max_attempts: 3,
+            has_conversation_history: false,
         };
         let host = "runtime.eu-central-1.kiro.dev";
 
@@ -539,7 +549,12 @@ mod tests {
                 .decorate_mcp(client.post(endpoint.mcp_url(&ctx)), &ctx)
                 .build()
                 .unwrap();
-            assert_eq!(mcp.url().as_str(), format!("https://{host}/mcp"));
+            let mcp_path = match endpoint.name() {
+                "ide" => "/mcp",
+                "cli" => "/",
+                name => panic!("unexpected endpoint: {name}"),
+            };
+            assert_eq!(mcp.url().as_str(), format!("https://{host}{mcp_path}"));
             assert_eq!(mcp.headers()["host"].to_str().unwrap(), host);
         }
     }
@@ -584,6 +599,7 @@ mod tests {
                 invocation_id: "test-invocation",
                 attempt: 1,
                 max_attempts: 3,
+                has_conversation_history: false,
             };
             for endpoint in endpoints {
                 let mcp = endpoint
@@ -600,6 +616,13 @@ mod tests {
                         mcp.headers()["x-amz-target"],
                         "AmazonCodeWhispererStreamingService.InvokeMCP"
                     );
+                    let transformed = endpoint.transform_mcp_body(
+                        r#"{"jsonrpc":"2.0","method":"tools/call"}"#,
+                        &ctx,
+                    );
+                    let value: serde_json::Value = serde_json::from_str(&transformed).unwrap();
+                    assert_eq!(value["profileArn"].as_str(), *expected);
+                    assert_eq!(value["jsonrpc"], "2.0");
                 }
             }
         }

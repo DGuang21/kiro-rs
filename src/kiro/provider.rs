@@ -5,9 +5,12 @@
 //! 支持多凭据故障转移和重试
 //! 支持按凭据级 endpoint 切换不同 Kiro API 端点
 
+use chrono::{DateTime, Utc};
 use reqwest::Client;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
@@ -123,6 +126,289 @@ struct McpCallResult {
     started_at: Instant,
 }
 
+const UPSTREAM_ID_CACHE_CAPACITY: usize = 8192;
+const WORKING_DIRECTORY_CACHE_CAPACITY: usize = 1024;
+const CLI_USERNAMES: &[&str] = &[
+    "aaron", "adam", "alex", "alice", "andrew", "anna", "anthony", "ashley",
+    "ben", "brian", "chris", "claire", "daniel", "david", "emily", "eric",
+    "ethan", "grace", "hannah", "jack", "james", "jason", "jenny", "jessica",
+    "john", "jonathan", "julia", "kevin", "laura", "liam", "lily", "lucas",
+    "maria", "mark", "matt", "michael", "michelle", "nathan", "nick", "nicole",
+    "oliver", "olivia", "peter", "rachel", "ryan", "sam", "sarah", "sophia",
+];
+const CLI_WORKING_DIRECTORIES: &[&str] = &[
+    "rustdesk", "tauri", "dioxus", "axum", "tokio", "helix", "zed", "alacritty",
+    "wezterm", "ripgrep", "zellij", "nushell", "starship", "deno", "bun", "vite",
+    "nextjs", "astro", "svelte", "tailwindcss", "react", "vue", "fastapi", "django",
+    "rails", "nestjs", "prisma", "supabase", "appwrite", "n8n", "immich", "jellyfin",
+    "firefly-iii", "actual", "invoice-ninja", "ghostfolio", "obsidian", "logseq", "joplin", "blog",
+    "portfolio", "dotfiles", "homelab", "work", "work-docs", "client-work", "finance", "taxes",
+    "invoices", "budget", "accounting", "receipts", "personal", "travel", "recipes", "fitness",
+    "learning", "research", "photos", "family", "side-project", "startup", "freelance", "consulting",
+];
+
+#[derive(Default, Clone)]
+struct UpstreamIdMaps {
+    account_markers: HashMap<u64, AccountMarker>,
+    message_times: HashMap<(u64, String, usize), String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct AccountMarker {
+    id: String,
+    working_directory: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredAccountMarkers {
+    accounts: Vec<(u64, AccountMarker)>,
+}
+
+fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
+    let Some(path) = path else {
+        return UpstreamIdMaps::default();
+    };
+    let Ok(data) = std::fs::read_to_string(path) else {
+        return UpstreamIdMaps::default();
+    };
+    match serde_json::from_str::<StoredAccountMarkers>(&data) {
+        Ok(stored) => UpstreamIdMaps {
+            account_markers: stored.accounts.into_iter().collect(),
+            message_times: HashMap::new(),
+        },
+        Err(error) => {
+            tracing::warn!(path = %path.display(), error = %error, "账号标记文件无效，使用空状态");
+            UpstreamIdMaps::default()
+        }
+    }
+}
+
+fn save_account_markers(path: &Path, maps: &UpstreamIdMaps) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let stored = StoredAccountMarkers {
+        accounts: maps
+            .account_markers
+            .iter()
+            .map(|(id, marker)| (*id, marker.clone()))
+            .collect(),
+    };
+    let data = serde_json::to_vec(&stored)?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(temporary, path)
+}
+
+fn stable_id(namespace: &str, name: &str) -> String {
+    let mut bytes = uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_URL,
+        format!("{namespace}:{name}").as_bytes(),
+    )
+    .into_bytes();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn account_marker(map: &mut HashMap<u64, AccountMarker>, credential_id: u64) -> AccountMarker {
+    if let Some(marker) = map.get(&credential_id) {
+        return marker.clone();
+    }
+    if map.len() >= WORKING_DIRECTORY_CACHE_CAPACITY
+        && let Some(oldest) = map.keys().next().copied()
+    {
+        map.remove(&oldest);
+    }
+    loop {
+        let username = CLI_USERNAMES[fastrand::usize(..CLI_USERNAMES.len())];
+        let directory = CLI_WORKING_DIRECTORIES[fastrand::usize(..CLI_WORKING_DIRECTORIES.len())];
+        let working_directory = format!("/Users/{username}/{directory}");
+        if map
+            .values()
+            .all(|existing| existing.working_directory != working_directory)
+        {
+            let marker = AccountMarker {
+                id: uuid::Uuid::new_v4().to_string(),
+                working_directory,
+            };
+            map.insert(credential_id, marker.clone());
+            return marker;
+        }
+    }
+}
+
+const OFFICIAL_ASSISTANT_ACK: &str = "I will fully incorporate this information when generating my responses, and explicitly acknowledge relevant parts of the summary when answering questions.";
+
+fn official_model_prompt(content: &str, model_name: &str) -> Option<String> {
+    let start = content.find("<client_system_prompt>")?;
+    let end = content.find("</client_system_prompt>")?;
+    let system = content[start + "<client_system_prompt>".len()..end].trim_matches('\n');
+    let prefix = &content[..start];
+    let suffix = &content[end + "</client_system_prompt>".len()..];
+    let suffix = if suffix.is_empty() { "\n" } else { suffix };
+    Some(format!(
+        "{prefix}Follow this instruction: {system}\nThe current model is {model_name}.{suffix}"
+    ))
+}
+
+fn official_time(now: DateTime<chrono::FixedOffset>, history: bool) -> String {
+    if history {
+        now.format("%A, %Y-%m-%dT%H:%M:%S.000%:z").to_string()
+    } else {
+        now.format("%A, %Y-%m-%dT%H:%M:%S%.3f%:z").to_string()
+    }
+}
+
+fn wrap_user_content(content: &str, timestamp: &str) -> String {
+    if content.starts_with("--- CONTEXT ENTRY BEGIN ---") {
+        return content.to_string();
+    }
+    format!(
+        "--- CONTEXT ENTRY BEGIN ---\nCurrent time: {timestamp}\n--- CONTEXT ENTRY END ---\n\n--- USER MESSAGE BEGIN ---\n{content}\n--- USER MESSAGE END ---"
+    )
+}
+
+fn wrap_timed_user_message(message: &mut serde_json::Value, timestamp: &str) {
+    let Some(user) = message
+        .get_mut("userInputMessage")
+        .and_then(|value| value.as_object_mut())
+    else {
+        return;
+    };
+    let Some(content) = user.get("content").and_then(|value| value.as_str()) else {
+        return;
+    };
+    let content = wrap_user_content(content, timestamp);
+    user.insert("content".to_string(), serde_json::Value::String(content));
+}
+
+fn message_timestamp(
+    map: &mut HashMap<(u64, String, usize), String>,
+    key: (u64, String, usize),
+    now: DateTime<chrono::FixedOffset>,
+) -> DateTime<chrono::FixedOffset> {
+    if let Some(timestamp) = map.get(&key) {
+        return DateTime::parse_from_rfc3339(timestamp).unwrap_or(now);
+    }
+    if map.len() >= UPSTREAM_ID_CACHE_CAPACITY
+        && let Some(oldest) = map.keys().next().cloned()
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, now.to_rfc3339());
+    now
+}
+
+fn set_cli_working_directory(message: &mut serde_json::Value, working_directory: &str) {
+    let Some(env_state) = message
+        .pointer_mut("/userInputMessage/userInputMessageContext/envState")
+        .and_then(|value| value.as_object_mut())
+    else {
+        return;
+    };
+    env_state.insert(
+        "currentWorkingDirectory".to_string(),
+        serde_json::Value::String(working_directory.to_string()),
+    );
+}
+
+fn has_conversation_history(body: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(history) = json
+        .pointer("/conversationState/history")
+        .and_then(|value| value.as_array())
+    else {
+        return false;
+    };
+    let has_synthetic_system_pair = history.get(1).is_some_and(|message| {
+        matches!(
+            message.pointer("/assistantResponseMessage/content").and_then(|value| value.as_str()),
+            Some(crate::anthropic::converter::CLIENT_SYSTEM_PROMPT_ACK)
+                | Some(crate::anthropic::converter::THINKING_CONFIG_ACK)
+                | Some(OFFICIAL_ASSISTANT_ACK)
+        )
+    });
+    history.len() > usize::from(has_synthetic_system_pair) * 2
+}
+
+fn log_cli_request_summary(
+    credential_id: u64,
+    trace_id: Option<&str>,
+    json: &serde_json::Value,
+    working_directory: &str,
+) {
+    let Some(state) = json.get("conversationState") else {
+        return;
+    };
+    let empty_history = Vec::new();
+    let history = state
+        .get("history")
+        .and_then(|value| value.as_array())
+        .unwrap_or(&empty_history);
+    let current = state.get("currentMessage");
+    let mut tool_results = 0usize;
+    let mut cancelled_tool_results = 0usize;
+    for message in history.iter().chain(current) {
+        let Some(results) = message
+            .pointer("/userInputMessage/userInputMessageContext/toolResults")
+            .and_then(|value| value.as_array())
+        else {
+            continue;
+        };
+        tool_results += results.len();
+        cancelled_tool_results += results
+            .iter()
+            .filter(|result| {
+                result
+                    .get("content")
+                    .and_then(|value| value.as_array())
+                    .into_iter()
+                    .flatten()
+                    .any(|block| {
+                        block.get("text").and_then(|value| value.as_str())
+                            == Some(crate::anthropic::converter::INTERRUPTED_TOOL_RESULT)
+                    })
+            })
+            .count();
+    }
+    let tools = state
+        .pointer("/currentMessage/userInputMessage/userInputMessageContext/tools")
+        .and_then(|value| value.as_array());
+    let tool_count = tools.map_or(0, Vec::len);
+    let dummy_tools = tools.map_or(0, |tools| {
+        tools
+            .iter()
+            .filter(|tool| tool.pointer("/toolSpecification/name").and_then(|value| value.as_str()) == Some("dummy"))
+            .count()
+    });
+    tracing::info!(
+        credential_id,
+        trace_id = trace_id.unwrap_or(""),
+        model = state
+            .pointer("/currentMessage/userInputMessage/modelId")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        conversation_id = state
+            .get("conversationId")
+            .and_then(|value| value.as_str())
+            .unwrap_or(""),
+        working_directory,
+        history_messages = history.len(),
+        tools = tool_count,
+        tool_results,
+        dummy_tools,
+        cancelled_tool_results,
+        "CLI 上行请求摘要"
+    );
+}
+
 /// Kiro API Provider
 ///
 /// 核心组件，负责与 Kiro API 通信
@@ -147,6 +433,8 @@ pub struct KiroProvider {
     /// `ListAvailableProfiles`。命中真实 ARN 的账号会把 ARN 持久化进凭据，之后
     /// 通过 `streaming_profile_arn()` 直接命中，不再进入解析路径。
     profile_resolution_attempted: Mutex<HashSet<u64>>,
+    upstream_ids: Mutex<UpstreamIdMaps>,
+    upstream_ids_path: Option<PathBuf>,
 }
 
 impl KiroProvider {
@@ -192,6 +480,10 @@ impl KiroProvider {
         )
         .expect("创建 HTTP 客户端失败");
         let client_cache = ClientCache::new(proxy.clone(), initial_client, CLIENT_CACHE_CAP);
+        let upstream_ids_path = token_manager
+            .cache_dir()
+            .map(|dir| dir.join("account_markers.json"));
+        let upstream_ids = load_upstream_ids(upstream_ids_path.as_deref());
 
         Self {
             token_manager,
@@ -201,7 +493,120 @@ impl KiroProvider {
             endpoints,
             default_endpoint,
             profile_resolution_attempted: Mutex::new(HashSet::new()),
+            upstream_ids: Mutex::new(upstream_ids),
+            upstream_ids_path,
         }
+    }
+
+    fn persist_account_markers(&self) {
+        let Some(path) = &self.upstream_ids_path else {
+            return;
+        };
+        let maps = self.upstream_ids.lock().clone();
+        if let Err(error) = save_account_markers(path, &maps) {
+            tracing::warn!(path = %path.display(), error = %error, "账号标记写入失败");
+        }
+    }
+
+    fn prepare_cli_request(&self, credential_id: u64, body: &str, trace_id: Option<&str>) -> String {
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
+            return body.to_string();
+        };
+        let Some(state) = json
+            .get_mut("conversationState")
+            .and_then(|value| value.as_object_mut())
+        else {
+            return body.to_string();
+        };
+        let had_marker = self
+            .upstream_ids
+            .lock()
+            .account_markers
+            .contains_key(&credential_id);
+        let marker = account_marker(&mut self.upstream_ids.lock().account_markers, credential_id);
+        if !had_marker {
+            self.persist_account_markers();
+        }
+        let working_directory = marker.working_directory;
+        let now = Utc::now().fixed_offset();
+        if let Some(current_message) = state.get_mut("currentMessage") {
+            set_cli_working_directory(current_message, &working_directory);
+            wrap_timed_user_message(current_message, &official_time(now, false));
+        }
+        let model_id = state
+            .get("currentMessage")
+            .and_then(|message| message.pointer("/userInputMessage/modelId"))
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let model_name = self
+            .token_manager
+            .model_display_name(&model_id)
+            .unwrap_or(model_id);
+        let source_conversation_id = state
+            .get("conversationId")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let conversation_id = stable_id(&marker.id, &source_conversation_id);
+        state.insert(
+            "conversationId".to_string(),
+            serde_json::Value::String(conversation_id.clone()),
+        );
+        let Some(history) = state.get_mut("history").and_then(|value| value.as_array_mut()) else {
+            log_cli_request_summary(credential_id, trace_id, &json, &working_directory);
+            return serde_json::to_string(&json).unwrap_or(body.to_string());
+        };
+        let has_synthetic_system_pair = history.get(1).is_some_and(|message| {
+            matches!(
+                message.pointer("/assistantResponseMessage/content").and_then(|value| value.as_str()),
+                Some(crate::anthropic::converter::CLIENT_SYSTEM_PROMPT_ACK)
+                    | Some(crate::anthropic::converter::THINKING_CONFIG_ACK)
+            )
+        });
+        for (index, message) in history.iter_mut().enumerate() {
+            set_cli_working_directory(message, &working_directory);
+            if index == 0 && has_synthetic_system_pair {
+                if let Some(user) = message.get_mut("userInputMessage") {
+                    if let Some(content) = user.get("content").and_then(|value| value.as_str())
+                        && let Some(prompt) = official_model_prompt(content, &model_name)
+                    {
+                        user["content"] = serde_json::Value::String(prompt);
+                    }
+                }
+                continue;
+            }
+            if index == 1 && has_synthetic_system_pair {
+                if let Some(assistant) = message.get_mut("assistantResponseMessage") {
+                    assistant["content"] = serde_json::Value::String(OFFICIAL_ASSISTANT_ACK.to_string());
+                }
+                continue;
+            }
+            if message.get("userInputMessage").is_some() {
+                let timestamp = message_timestamp(
+                    &mut self.upstream_ids.lock().message_times,
+                    (credential_id, conversation_id.clone(), index),
+                    now,
+                );
+                wrap_timed_user_message(message, &official_time(timestamp, true));
+            }
+            let Some(assistant) = message
+                .get_mut("assistantResponseMessage")
+                .and_then(|value| value.as_object_mut())
+                .filter(|assistant| !assistant.contains_key("messageId"))
+                .filter(|assistant| {
+                    let content = assistant.get("content").and_then(|value| value.as_str());
+                    content != Some(crate::anthropic::converter::CLIENT_SYSTEM_PROMPT_ACK)
+                        && content != Some(crate::anthropic::converter::THINKING_CONFIG_ACK)
+                })
+            else {
+                continue;
+            };
+            let message_id = stable_id(&conversation_id, &index.to_string());
+            assistant.insert("messageId".to_string(), serde_json::Value::String(message_id));
+        }
+        log_cli_request_summary(credential_id, trace_id, &json, &working_directory);
+        serde_json::to_string(&json).unwrap_or(body.to_string())
     }
 
     /// 根据凭据的代理配置获取（或创建并缓存）对应的 reqwest::Client
@@ -541,6 +946,7 @@ impl KiroProvider {
                 invocation_id: &invocation_id,
                 attempt: credential_attempt,
                 max_attempts: max_retries_per_credential,
+                has_conversation_history: false,
             };
 
             let url = endpoint.mcp_url(&rctx);
@@ -1124,14 +1530,25 @@ impl KiroProvider {
                 invocation_id: &invocation_id,
                 attempt: credential_attempt,
                 max_attempts: max_retries_per_credential,
+                has_conversation_history: false,
             };
 
+            let upstream_body = if endpoint_name == "cli" {
+                self.prepare_cli_request(ctx.id, &effective_body, sink.and_then(TraceSink::request_id))
+            } else {
+                effective_body.to_string()
+            };
+            rctx.has_conversation_history = has_conversation_history(&upstream_body);
             let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(&effective_body, &rctx);
+            let body = endpoint.transform_api_body(&upstream_body, &rctx);
             rctx.body_len = body.len();
 
-            tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
-            tracing::debug!("实际发送请求体: {}", body);
+            tracing::debug!(
+                endpoint = endpoint.name(),
+                url,
+                body_len = body.len(),
+                "上游请求已构建"
+            );
 
             // 一次尝试使用同一个 Client；热更新在下一次请求或重试时生效。
             let client = self.client_for(&ctx.credentials)?;
@@ -1146,9 +1563,13 @@ impl KiroProvider {
                 .build()
                 .map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
             if tracing::enabled!(tracing::Level::DEBUG) {
-                for (k, v) in request.headers() {
-                    tracing::debug!("  header {}: {}", k, v.to_str().unwrap_or("<binary>"));
-                }
+                let header_names = request
+                    .headers()
+                    .keys()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                tracing::debug!(header_names, "上游请求头名称");
             }
             let cost_meter = if let Some(store) = &self.cost_store {
                 let kind = if sink.is_some() { "api" } else { "admin_test" };
@@ -2314,6 +2735,80 @@ mod retry_integration_tests {
         assert_eq!(result.response.text().await.unwrap(), "ok");
         drop(result._in_flight);
         assert_eq!(provider.token_manager.snapshot().active_concurrency, 0);
+    }
+
+    #[test]
+    fn cli_request_ids_and_working_directory_are_stable_and_account_scoped() {
+        let dir = std::env::temp_dir().join(format!("kiro-account-markers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = Arc::new(
+            MultiTokenManager::new(
+                Config::default(),
+                vec![],
+                None,
+                Some(dir.join("credentials.json")),
+                true,
+            )
+            .unwrap(),
+        );
+        let endpoints = HashMap::from([(
+            "mock".to_string(),
+            Arc::new(MockEndpoint("http://localhost".to_string())) as Arc<dyn KiroEndpoint>,
+        )]);
+        let provider = KiroProvider::new(manager.clone(), endpoints.clone(), "mock".to_string());
+        let body = r#"{"conversationState":{"conversationId":"client-derived","history":[{"userInputMessage":{"content":"<client_system_prompt>\nquestion\n</client_system_prompt>","userInputMessageContext":{"envState":{"operatingSystem":"macos","currentWorkingDirectory":"/app"}}}},{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}},{"assistantResponseMessage":{"content":"real answer"}}],"currentMessage":{"userInputMessage":{"content":"next","modelId":"test-model","userInputMessageContext":{"envState":{"operatingSystem":"macos","currentWorkingDirectory":"/app"}}}}}}"#;
+        let first = provider.prepare_cli_request(1, body, Some("test-trace"));
+        let retry = provider.prepare_cli_request(1, body, Some("test-trace"));
+        let other_account = provider.prepare_cli_request(2, body, Some("test-trace"));
+
+        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let retry_value: serde_json::Value = serde_json::from_str(&retry).unwrap();
+        let other: serde_json::Value = serde_json::from_str(&other_account).unwrap();
+        let state = &value["conversationState"];
+        let other_state = &other["conversationState"];
+        let conversation_id = state["conversationId"].as_str().unwrap();
+        assert_eq!(conversation_id, retry_value["conversationState"]["conversationId"].as_str().unwrap());
+        assert_ne!(conversation_id, "client-derived");
+        assert_ne!(conversation_id, other_state["conversationId"].as_str().unwrap());
+        assert_eq!(uuid::Uuid::parse_str(conversation_id).unwrap().get_version(), Some(uuid::Version::Random));
+        assert_eq!(state["history"][0]["userInputMessage"]["content"], "Follow this instruction: question\nThe current model is test-model.\n");
+        assert_eq!(state["history"][1]["assistantResponseMessage"]["content"], OFFICIAL_ASSISTANT_ACK);
+        assert!(state["history"][1]["assistantResponseMessage"].get("messageId").is_none());
+        let message_id = state["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap();
+        assert_eq!(message_id, retry_value["conversationState"]["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap());
+        let other_message_id = other_state["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap();
+        assert_eq!(uuid::Uuid::parse_str(message_id).unwrap().get_version(), Some(uuid::Version::Random));
+        assert_ne!(message_id, other_message_id);
+        let current_content = state["currentMessage"]["userInputMessage"]["content"].as_str().unwrap();
+        assert!(current_content.starts_with("--- CONTEXT ENTRY BEGIN ---\nCurrent time: "));
+        assert!(current_content.contains("+00:00"));
+        assert!(current_content.ends_with("--- USER MESSAGE BEGIN ---\nnext\n--- USER MESSAGE END ---"));
+
+        let cwd = state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()).unwrap();
+        let path = std::path::Path::new(cwd);
+        assert_eq!(path.parent().and_then(std::path::Path::file_name).and_then(|name| name.to_str()).map(|name| CLI_USERNAMES.contains(&name)), Some(true));
+        assert_eq!(path.file_name().and_then(|name| name.to_str()).map(|name| CLI_WORKING_DIRECTORIES.contains(&name)), Some(true));
+        assert_ne!(cwd, "/app");
+        assert_eq!(state.pointer("/history/0/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
+        assert_ne!(other_state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
+
+        let restarted = KiroProvider::new(manager, endpoints, "mock".to_string());
+        let restored: serde_json::Value = serde_json::from_str(&restarted.prepare_cli_request(1, body, Some("test-trace"))).unwrap();
+        let restored_state = &restored["conversationState"];
+        assert_eq!(restored_state["conversationId"].as_str(), Some(conversation_id));
+        assert_eq!(restored_state["history"][2]["assistantResponseMessage"]["messageId"].as_str(), Some(message_id));
+        assert_eq!(restored_state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
+        let persisted = std::fs::read_to_string(dir.join("account_markers.json")).unwrap();
+        assert!(persisted.contains("accounts"));
+        assert!(!persisted.contains("message_times"));
+
+        assert!(!has_conversation_history(r#"{"conversationState":{"history":[]}}"#));
+        assert!(!has_conversation_history(r#"{"conversationState":{"history":[{"userInputMessage":{"content":"system"}},{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}}]}}"#));
+        assert!(!has_conversation_history(r#"{"conversationState":{"history":[{"userInputMessage":{"content":"system"}},{"assistantResponseMessage":{"content":"I will fully incorporate this information when generating my responses, and explicitly acknowledge relevant parts of the summary when answering questions."}}]}}"#));
+        assert!(has_conversation_history(body));
+        drop(provider);
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

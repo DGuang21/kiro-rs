@@ -203,15 +203,15 @@ const CLIENT_SYSTEM_PROMPT_CLOSE: &str = "</client_system_prompt>";
 
 /// 上面那条 user 消息之后必须跟一条 assistant 消息（Kiro 历史要求一问一答）。
 /// 只说明身份，不带任何风格要求。
-const CLIENT_SYSTEM_PROMPT_ACK: &str =
+pub(crate) const CLIENT_SYSTEM_PROMPT_ACK: &str =
     "Understood. I will follow the client system prompt above.";
 
 /// 没有系统提示、只有 thinking 配置时的那对消息里的 assistant 一句。
-const THINKING_CONFIG_ACK: &str = "Understood. I will use the thinking configuration above.";
+pub(crate) const THINKING_CONFIG_ACK: &str = "Understood. I will use the thinking configuration above.";
 
 /// 历史里的工具调用没有拿到结果（客户端中断等）时，网关补的 tool_result 内容。
-const INTERRUPTED_TOOL_RESULT: &str =
-    "No result was received for this tool call; it was interrupted before it returned.";
+pub(crate) const INTERRUPTED_TOOL_RESULT: &str = "Tool use was cancelled by the user";
+const DUMMY_TOOL_NAME: &str = "dummy";
 
 const MAX_MODEL_ID_LEN: usize = 256;
 
@@ -1002,6 +1002,53 @@ fn create_placeholder_tool(name: &str) -> Tool {
     }
 }
 
+fn create_dummy_tool() -> Tool {
+    Tool {
+        tool_specification: ToolSpecification {
+            name: DUMMY_TOOL_NAME.to_string(),
+            description: "This is a dummy tool. If you are seeing this that means the tool associated with this tool call is not in the list of available tools. This could be because a wrong tool name was supplied or the list of tools has changed since the conversation has started. Do not show this when user asks you to list tools.".to_string(),
+            input_schema: InputSchema::from_json(serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            })),
+        },
+    }
+}
+
+fn enforce_tool_use_history_invariants(history: &mut [Message], tools: &[Tool]) {
+    let tool_names: std::collections::HashSet<&str> = tools
+        .iter()
+        .map(|tool| tool.tool_specification.name.as_str())
+        .filter(|name| *name != DUMMY_TOOL_NAME)
+        .collect();
+    for message in history {
+        let Message::Assistant(assistant) = message else {
+            continue;
+        };
+        for tool_use in assistant
+            .assistant_response_message
+            .tool_uses
+            .iter_mut()
+            .flatten()
+        {
+            if tool_names.contains(tool_use.name.as_str()) {
+                continue;
+            }
+            let matches: Vec<&str> = tool_names
+                .iter()
+                .copied()
+                .filter(|name| name.ends_with(tool_use.name.as_str()))
+                .collect();
+            if matches.len() == 1 {
+                tool_use.name = matches[0].to_string();
+            } else {
+                tool_use.name = DUMMY_TOOL_NAME.to_string();
+            }
+        }
+    }
+}
+
 fn create_compaction_history_tool() -> Tool {
     let mut tool = create_placeholder_tool(COMPACTION_HISTORY_TOOL_NAME);
     tool.tool_specification.description =
@@ -1180,7 +1227,7 @@ fn convert_request_with_history_options(
     });
     let last_message = messages.last().unwrap();
     let mut images = Vec::new();
-    let (mut text_content, tool_results) = process_message_content(
+    let (mut text_content, mut tool_results) = process_message_content(
         &last_message.content,
         &mut image_dedup,
         &mut images,
@@ -1188,7 +1235,21 @@ fn convert_request_with_history_options(
         tool_compatibility_mode,
     )?;
 
-    // 8. 验证并过滤 tool_use/tool_result 配对
+    // 8. 当前 tool_result 没有前置 tool_use 时，按 CLI 规则转成 user 正文。
+    let has_pending_tool_use = history.last().is_some_and(|message| match message {
+        Message::Assistant(assistant) => assistant
+            .assistant_response_message
+            .tool_uses
+            .as_ref()
+            .is_some_and(|tool_uses| !tool_uses.is_empty()),
+        Message::User(_) => false,
+    });
+    if purpose == ConversionPurpose::Generate && !tool_results.is_empty() && !has_pending_tool_use {
+        text_content = tool_results_as_content(&tool_results);
+        tool_results.clear();
+    }
+
+    // 9. 验证并过滤 tool_use/tool_result 配对
     let validated_tool_results = if purpose != ConversionPurpose::Generate {
         validate_compaction_tool_sequence(&history, &tool_results)?;
         tool_results.clone()
@@ -1205,17 +1266,19 @@ fn convert_request_with_history_options(
         }
         let (mut validated_tool_results, orphaned_tool_use_ids) =
             validate_tool_pairing(&history, &tool_results);
-        // 没拿到结果的工具调用保留在历史里，补一条写明"被中断、没有结果"的 tool_result
-        // （Kiro 要求每个 tool_use 都有结果）。历史中段的补到紧跟它的那条 user 消息，
-        // 最后一条 assistant 的补到当前消息。
-        let current_synth = pair_orphaned_tool_uses(&mut history, &orphaned_tool_use_ids);
-        validated_tool_results.extend(current_synth);
+        // 当前 user 完全缺少 tool_result 时，保留最后一条 assistant 的工具调用，
+        // 并按 CLI 规则补 cancelled 结果。
+        if tool_results.is_empty() {
+            let current_synth = pair_orphaned_tool_uses(&mut history, &orphaned_tool_use_ids);
+            validated_tool_results.extend(current_synth);
+        }
         validated_tool_results
     };
 
-    // 10. 收集历史中使用的工具名称，为缺失的工具生成占位符定义
-    // Kiro API 要求：历史消息中引用的工具必须在 tools 列表中有定义
-    // 注意：Kiro 匹配工具名称时忽略大小写，所以这里也需要忽略大小写比较
+    // 10. 按 CLI 规则修复历史工具名，并补齐修复后引用的工具定义。
+    if purpose == ConversionPurpose::Generate {
+        enforce_tool_use_history_invariants(&mut history, &tools);
+    }
     let history_tool_names = collect_history_tool_names(&history);
     let existing_tool_names: std::collections::HashSet<_> = tools
         .iter()
@@ -1230,7 +1293,11 @@ fn convert_request_with_history_options(
     } else {
         for tool_name in history_tool_names {
             if !existing_tool_names.contains(&tool_name.to_lowercase()) {
-                tools.push(create_placeholder_tool(&tool_name));
+                tools.push(if tool_name == DUMMY_TOOL_NAME {
+                    create_dummy_tool()
+                } else {
+                    create_placeholder_tool(&tool_name)
+                });
             }
         }
     }
@@ -1398,7 +1465,6 @@ fn process_message_content(
                                 tool_use_id,
                                 content: result_content,
                                 status: Some(status.to_string()),
-                                is_error,
                             });
                         }
                     }
@@ -1612,17 +1678,9 @@ fn push_tool_result_text(
     result.push(map);
 }
 
-/// 验证并过滤 tool_use/tool_result 配对
+/// 验证历史 tool_use/tool_result 配对。
 ///
-/// 收集所有 tool_use_id，验证 tool_result 是否匹配
-/// 静默跳过孤立的 tool_use 和 tool_result，输出警告日志
-///
-/// # Arguments
-/// * `history` - 历史消息引用
-/// * `tool_results` - 当前消息中的 tool_result 列表
-///
-/// # Returns
-/// 元组：(经过验证和过滤后的 tool_result 列表, 孤立的 tool_use_id 集合)
+/// 首条历史消息或无法配对的结果按 CLI 规则转成 user 正文；有效结果保留在原位置。
 fn filter_historical_tool_results(history: &mut [Message]) {
     for index in 0..history.len() {
         let (before, current_and_after) = history.split_at_mut(index);
@@ -1634,6 +1692,11 @@ fn filter_historical_tool_results(history: &mut [Message]) {
             .user_input_message_context
             .tool_results;
         if tool_results.is_empty() {
+            continue;
+        }
+        if index == 0 {
+            user.user_input_message.content = tool_results_as_content(tool_results);
+            tool_results.clear();
             continue;
         }
 
@@ -1649,20 +1712,26 @@ fn filter_historical_tool_results(history: &mut [Message]) {
             .flatten()
             .map(|tool_use| tool_use.tool_use_id.as_str())
             .collect();
-        tool_results.retain(|result| {
+        let mut orphaned = Vec::new();
+        let original = std::mem::take(tool_results);
+        for result in original {
             let Some(position) = pending_ids
                 .iter()
                 .position(|tool_use_id| *tool_use_id == result.tool_use_id)
             else {
                 tracing::warn!(
                     tool_use_id = %result.tool_use_id,
-                    "跳过历史孤立或重复的 tool_result：紧邻的 assistant 消息中没有对应 tool_use"
+                    "历史孤立或重复的 tool_result 转为 user 正文"
                 );
-                return false;
+                orphaned.push(result);
+                continue;
             };
             pending_ids.swap_remove(position);
-            true
-        });
+            tool_results.push(result);
+        }
+        if !orphaned.is_empty() {
+            user.user_input_message.content = tool_results_as_content(&orphaned);
+        }
     }
 }
 
@@ -1699,10 +1768,17 @@ fn validate_tool_pairing(
         }
     }
 
-    // 3. 计算真正未配对的 tool_use_ids（排除历史中已配对的）
-    let mut unpaired_tool_use_ids: HashSet<String> = all_tool_use_ids
-        .difference(&history_tool_result_ids)
-        .cloned()
+    // 3. 当前消息只配对最后一条 assistant 的工具调用；更早的合法回合已经闭合。
+    let mut unpaired_tool_use_ids: HashSet<String> = history
+        .last()
+        .and_then(|message| match message {
+            Message::Assistant(assistant) => assistant.assistant_response_message.tool_uses.as_ref(),
+            Message::User(_) => None,
+        })
+        .into_iter()
+        .flatten()
+        .map(|tool_use| tool_use.tool_use_id.clone())
+        .filter(|tool_use_id| !history_tool_result_ids.contains(tool_use_id))
         .collect();
 
     // 4. 过滤并验证当前消息的 tool_results
@@ -1803,8 +1879,8 @@ fn validate_compaction_tool_sequence(
 ///
 /// Kiro API 要求每个 tool_use 必须有对应的 tool_result，否则返回 400 Bad Request。
 /// 以前的做法是把这些 tool_use 从历史里删掉，模型就看不到自己真实发起过的调用。
-/// 现在保留调用，在紧跟它的那条 user 消息里补一条 error 状态的 tool_result，
-/// 内容如实写明调用被中断、没有结果。
+/// 现在保留调用，在当前 user 消息里补一条 error 状态的 tool_result，
+/// 使用 CLI 的 cancelled 文案。
 ///
 /// 返回需要补到当前消息里的结果（孤立调用在历史最后一条 assistant 里时）。
 fn pair_orphaned_tool_uses(
@@ -1898,6 +1974,20 @@ fn tool_result_text(result: &ToolResult) -> String {
         .filter_map(|c| c.get("text").and_then(|v| v.as_str()))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn tool_results_as_content(results: &[ToolResult]) -> String {
+    let content = results
+        .iter()
+        .flat_map(|result| result.content.iter())
+        .filter_map(|block| block.get("text").and_then(|value| value.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if content.is_empty() {
+        "<tool result redacted>".to_string()
+    } else {
+        content
+    }
 }
 
 /// Kiro API 工具名称最大长度限制
@@ -3895,6 +3985,29 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_history_names_use_unique_suffix_or_dummy() {
+        let assistant = AssistantMessage::new("").with_tool_uses(vec![
+            ToolUseEntry::new("tool-1", "read").with_input(serde_json::json!({})),
+            ToolUseEntry::new("tool-2", "write").with_input(serde_json::json!({})),
+        ]);
+        let mut history = vec![Message::Assistant(HistoryAssistantMessage {
+            assistant_response_message: assistant,
+        })];
+        let tools = vec![
+            create_placeholder_tool("fs_read"),
+            create_placeholder_tool("mcp__read"),
+            create_placeholder_tool("fs_write"),
+        ];
+        enforce_tool_use_history_invariants(&mut history, &tools);
+        let Message::Assistant(assistant) = &history[0] else {
+            unreachable!();
+        };
+        let tool_uses = assistant.assistant_response_message.tool_uses.as_ref().unwrap();
+        assert_eq!(tool_uses[0].name, DUMMY_TOOL_NAME);
+        assert_eq!(tool_uses[1].name, "fs_write");
+    }
+
+    #[test]
     fn test_create_placeholder_tool() {
         let tool = create_placeholder_tool("my_custom_tool");
 
@@ -4450,7 +4563,7 @@ mod tests {
     }
 
     #[test]
-    fn test_historical_orphaned_empty_tool_result_is_removed() {
+    fn test_historical_orphaned_tool_result_becomes_user_content() {
         let req = request_from_json(serde_json::json!({
             "model": "claude-opus-5.5",
             "max_tokens": 1024,
@@ -4469,6 +4582,9 @@ mod tests {
         assert!(result.conversation_state.history.iter().all(|message| {
             !matches!(message, Message::User(user)
                 if !user.user_input_message.user_input_message_context.tool_results.is_empty())
+        }));
+        assert!(result.conversation_state.history.iter().any(|message| {
+            matches!(message, Message::User(user) if user.user_input_message.content == "orphaned")
         }));
     }
 
@@ -4511,7 +4627,6 @@ mod tests {
 
         let result = convert_request(&req).unwrap();
 
-        // 验证 tools 列表中包含了历史中使用的工具的占位符定义
         let tools = &result
             .conversation_state
             .current_message
@@ -4521,8 +4636,8 @@ mod tests {
 
         assert!(!tools.is_empty(), "tools 列表不应为空");
         assert!(
-            tools.iter().any(|t| t.tool_specification.name == "read"),
-            "tools 列表应包含 'read' 工具的占位符定义"
+            tools.iter().any(|t| t.tool_specification.name == DUMMY_TOOL_NAME),
+            "不可用的历史工具应改成 dummy"
         );
     }
 
@@ -5918,7 +6033,7 @@ mod tests {
         }
 
         #[test]
-        fn fixreq_l3_placeholder_tool_is_marked_unavailable() {
+        fn fixreq_l3_unavailable_history_tool_uses_official_dummy() {
             let r = convert(json!({
                 "model": "claude-opus-5.5",
                 "max_tokens": 1024,
@@ -5936,11 +6051,11 @@ mod tests {
             let tools = &current(&r).user_input_message_context.tools;
             let placeholder = tools
                 .iter()
-                .find(|t| t.tool_specification.name == "old_tool")
-                .expect("history tool needs a placeholder definition");
+                .find(|t| t.tool_specification.name == DUMMY_TOOL_NAME)
+                .expect("history tool needs the dummy definition");
             let d = &placeholder.tool_specification.description;
-            assert!(d.contains("not available"), "{d}");
-            assert!(d.contains("Do not call it"), "{d}");
+            assert!(d.contains("This is a dummy tool"), "{d}");
+            assert!(d.contains("Do not show this when user asks you to list tools"), "{d}");
         }
 
         #[test]
@@ -6092,9 +6207,9 @@ mod tests {
                 .find(|t| t.tool_use_id == "toolu_orphan")
                 .expect("orphaned call needs a result");
             assert_eq!(synth.status.as_deref(), Some("error"));
-            assert!(result_text(synth).contains("interrupted"));
+            assert_eq!(result_text(synth), "Tool use was cancelled by the user");
 
-            // 历史中段的孤立调用：结果补到紧跟它的那条 user 消息里
+            // CLI 只修复最后一条 assistant 的未完成调用，不回写更早的闭合回合。
             let r = convert(json!({
                 "model": "claude-opus-5.5",
                 "max_tokens": 1024,
@@ -6119,11 +6234,34 @@ mod tests {
                 .iter()
                 .map(|t| t.tool_use_id.as_str())
                 .collect();
-            assert_eq!(ids, vec!["toolu_a1", "toolu_a2"]);
+            assert_eq!(ids, vec!["toolu_a1"]);
+
+            let r = convert(json!({
+                "model": "claude-opus-5.5",
+                "max_tokens": 1024,
+                "messages": [
+                    {"role": "user", "content": "go"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "toolu_b1", "name": "run_code", "input": {}},
+                        {"type": "tool_use", "id": "toolu_b2", "name": "run_code", "input": {}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_b1", "content": "r1"}
+                    ]}
+                ],
+                "tools": [run_code_tool()]
+            }));
+            let ids: Vec<&str> = current(&r)
+                .user_input_message_context
+                .tool_results
+                .iter()
+                .map(|result| result.tool_use_id.as_str())
+                .collect();
+            assert_eq!(ids, vec!["toolu_b1"]);
         }
 
         #[test]
-        fn fixreq_l7_resent_tool_result_with_new_content_is_kept() {
+        fn fixreq_l7_orphaned_tool_result_replaces_current_content() {
             let build = |resent: &str| {
                 json!({
                     "model": "claude-opus-5.5",
@@ -6147,12 +6285,11 @@ mod tests {
             };
             let r = convert(build("NEW_OUT_82"));
             let cur = current(&r);
-            assert!(cur.content.contains("NEW_OUT_82"), "{}", cur.content);
-            assert!(cur.content.contains("check"));
+            assert_eq!(cur.content, "NEW_OUT_82");
             assert!(cur.user_input_message_context.tool_results.is_empty());
 
             let r = convert(build("OLD_OUT_81"));
-            assert_eq!(current(&r).content, "check", "identical resend adds nothing");
+            assert_eq!(current(&r).content, "OLD_OUT_81");
         }
 
         #[test]

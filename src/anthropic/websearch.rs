@@ -587,7 +587,7 @@ pub(crate) async fn call_mcp_api(
 ) -> anyhow::Result<McpResponse> {
     let request_body = serde_json::to_string(request)?;
 
-    tracing::debug!("MCP request: {}", request_body);
+    tracing::debug!(body_len = request_body.len(), "MCP 请求已构建");
 
     if let Some(sink) = sink {
         return provider
@@ -608,7 +608,7 @@ pub(crate) async fn call_mcp_api(
 }
 
 fn parse_mcp_response(body: &str) -> anyhow::Result<McpResponse> {
-    tracing::debug!("MCP response: {}", body);
+    tracing::debug!(body_len = body.len(), "MCP 响应已接收");
 
     let mcp_response: McpResponse = serde_json::from_str(body)?;
 

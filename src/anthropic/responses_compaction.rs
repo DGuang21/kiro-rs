@@ -312,7 +312,7 @@ async fn run_attempt(
             &format!("failed to serialize compaction request: {error}"),
         ))
     })?;
-    tracing::debug!("Kiro compaction request body: {}", request_body);
+    tracing::debug!(body_len = request_body.len(), "Kiro 压缩请求已构建");
 
     let input_tokens = token::count_all_tokens_ref(
         &anthropic_req.model,

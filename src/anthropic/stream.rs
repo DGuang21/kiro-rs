@@ -2044,8 +2044,6 @@ impl StreamContext {
                     self.native_stop_reason = Some(reason.to_string());
                 }
                 if let Some(info) = metadata.content_filter_refusal_info() {
-                    let refusal = crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info);
-                    tracing::warn!("上游内容过滤拒答: {}", refusal);
                     self.state_manager.set_stop_reason(REFUSAL_STOP_REASON);
                     self.state_manager.set_refusal_stop_details(
                         crate::kiro::model::events::MetadataEvent::anthropic_stop_details(&info),

@@ -70,7 +70,7 @@ impl KiroEndpoint for CliEndpoint {
     }
 
     fn mcp_url(&self, ctx: &RequestContext<'_>) -> String {
-        format!("https://{}/mcp", self.host(ctx))
+        format!("https://{}/", self.host(ctx))
     }
 
     fn decorate_api(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder {
@@ -87,11 +87,14 @@ impl KiroEndpoint for CliEndpoint {
         if let Some(token_type) = ctx.credentials.token_type_header() {
             req = req.header("tokentype", token_type);
         }
-        req.header(
+        req = req.header(
             "x-amzn-kiro-attempt",
             format!("{};max={}", ctx.attempt, ctx.max_attempts),
-        )
-        .header("Authorization", format!("Bearer {}", ctx.token))
+        );
+        if ctx.has_conversation_history {
+            req = req.header("x-amzn-kiro-fallback", "0;max=0");
+        }
+        req.header("Authorization", format!("Bearer {}", ctx.token))
         .header("amz-sdk-request", ctx.sdk_request_header())
         .header("amz-sdk-invocation-id", ctx.invocation_id)
         .header("accept", "*/*")
@@ -129,6 +132,27 @@ impl KiroEndpoint for CliEndpoint {
         .header("host", self.host(ctx))
     }
 
+    fn transform_mcp_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
+        let Some(arn) = ctx.credentials.streaming_profile_arn() else {
+            return body.to_string();
+        };
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
+            return body.to_string();
+        };
+        let Some(object) = json.as_object_mut() else {
+            return body.to_string();
+        };
+        let mut ordered = serde_json::Map::new();
+        ordered.insert("profileArn".to_string(), serde_json::Value::String(arn));
+        for (key, value) in std::mem::take(object) {
+            if key != "profileArn" {
+                ordered.insert(key, value);
+            }
+        }
+        *object = ordered;
+        serde_json::to_string(&json).unwrap_or_else(|_| body.to_string())
+    }
+
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
         // OAuth 凭据走 CLI 协议时上游要求 profileArn；API Key 凭据 streaming_profile_arn() 为 None，不注入
         set_origin_kiro_cli(&super::ide::inject_profile_arn(
@@ -154,7 +178,7 @@ fn order_context(context: &mut serde_json::Map<String, serde_json::Value>) {
         .and_then(|value| value.as_array_mut())
     {
         for result in results.iter_mut().filter_map(|value| value.as_object_mut()) {
-            order_object(result, &["toolUseId", "content", "status", "isError"]);
+            order_object(result, &["toolUseId", "content", "status"]);
         }
     }
     if let Some(tools) = context
@@ -259,8 +283,7 @@ fn order_v2_json(json: &mut serde_json::Value) {
 /// 1. 所有 "AI_EDITOR" origin 替换为 "KIRO_CLI"
 /// 2. 移除 conversationState.agentContinuationId（Kiro CLI 不发送此字段）
 /// 3. 移除 history 中用户消息的 modelId（Kiro CLI V2 不在历史消息里发送此字段）
-/// 4. 为 history 中缺少 messageId 的 assistant 消息生成稳定 ID
-/// 5. 按官方 V2 的 Smithy 序列化顺序排列已知字段
+/// 4. 按官方 V2 的 Smithy 序列化顺序排列已知字段
 fn set_origin_kiro_cli(body: &str) -> String {
     let body = body.replace("\"origin\":\"AI_EDITOR\"", "\"origin\":\"KIRO_CLI\"");
 
@@ -274,36 +297,13 @@ fn set_origin_kiro_cli(body: &str) -> String {
     {
         state.remove("agentContinuationId");
 
-        let conversation_id = state
-            .get("conversationId")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
         if let Some(history) = state.get_mut("history").and_then(|v| v.as_array_mut()) {
-            for (index, msg) in history.iter_mut().enumerate() {
+            for msg in history.iter_mut() {
                 if let Some(user_input) = msg
                     .get_mut("userInputMessage")
                     .and_then(|v| v.as_object_mut())
                 {
                     user_input.remove("modelId");
-                }
-                if let Some(assistant) = msg
-                    .get_mut("assistantResponseMessage")
-                    .and_then(|v| v.as_object_mut())
-                    .filter(|assistant| !assistant.contains_key("messageId"))
-                {
-                    let mut message_id = uuid::Uuid::new_v5(
-                        &uuid::Uuid::NAMESPACE_URL,
-                        format!("kiro-rs:v2-message:{conversation_id}:{index}").as_bytes(),
-                    )
-                    .into_bytes();
-                    // 官方使用 UUID v4；确定性生成后对齐版本位，避免重试改变历史。
-                    message_id[6] = (message_id[6] & 0x0f) | 0x40;
-                    let message_id = uuid::Uuid::from_bytes(message_id);
-                    assistant.insert(
-                        "messageId".to_string(),
-                        serde_json::Value::String(message_id.to_string()),
-                    );
                 }
             }
         }
@@ -335,6 +335,7 @@ mod tests {
             invocation_id: "invocation",
             attempt: 2,
             max_attempts: 3,
+            has_conversation_history: false,
         };
         let request = CliEndpoint::new()
             .decorate_api(
@@ -352,6 +353,7 @@ mod tests {
         assert!(request_metadata.starts_with("ttl="));
         assert!(request_metadata.ends_with("; attempt=2; max=3"));
         assert_eq!(request.headers()["x-amzn-kiro-attempt"], "2;max=3");
+        assert!(!request.headers().contains_key("x-amzn-kiro-fallback"));
     }
 
     #[tokio::test]
@@ -392,6 +394,7 @@ mod tests {
             invocation_id: "invocation",
             attempt: 1,
             max_attempts: 3,
+            has_conversation_history: true,
         };
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let request = CliEndpoint::new()
@@ -423,6 +426,7 @@ mod tests {
                 "x-amzn-codewhisperer-optout",
                 "tokentype",
                 "x-amzn-kiro-attempt",
+                "x-amzn-kiro-fallback",
                 "authorization",
                 "amz-sdk-request",
                 "amz-sdk-invocation-id",
@@ -432,6 +436,7 @@ mod tests {
             ]
         );
         assert!(raw.contains("content-length: 2\r\n"));
+        assert!(raw.contains("x-amzn-kiro-fallback: 0;max=0\r\n"));
     }
 
     #[test]
@@ -451,17 +456,17 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_history_message_id_is_stable() {
-        let body = r#"{"conversationState":{"conversationId":"c1","history":[{"assistantResponseMessage":{"content":""}}],"currentMessage":{"userInputMessage":{"content":"next","origin":"AI_EDITOR"}}}}"#;
-        let first = set_origin_kiro_cli(body);
-        let second = set_origin_kiro_cli(body);
-        assert_eq!(first, second);
-        let value: serde_json::Value = serde_json::from_str(&first).unwrap();
-        let id = value["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"]
-            .as_str()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .unwrap();
-        assert_eq!(id.get_version(), Some(uuid::Version::Random));
+    fn test_cli_synthetic_ack_does_not_get_message_id() {
+        let body = r#"{"conversationState":{"conversationId":"c1","history":[{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}},{"assistantResponseMessage":{"messageId":"existing-id","content":"real answer"}}],"currentMessage":{"userInputMessage":{"content":"next","origin":"AI_EDITOR"}}}}"#;
+        let result = set_origin_kiro_cli(body);
+        let value: serde_json::Value = serde_json::from_str(&result).unwrap();
+        assert!(value["conversationState"]["history"][0]["assistantResponseMessage"]
+            .get("messageId")
+            .is_none());
+        assert_eq!(
+            value["conversationState"]["history"][1]["assistantResponseMessage"]["messageId"],
+            "existing-id"
+        );
     }
 
     #[test]

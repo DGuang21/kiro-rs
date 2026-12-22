@@ -248,6 +248,10 @@ impl RequestTracer {
         }
     }
 
+    pub(crate) fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
     /// 记录客户端原始思考配置与实际下发给上游的思考控制。
     pub(crate) fn set_thinking_request(&self, client: String, upstream: String) {
         *self.client_effort.lock() = Some(client);
@@ -485,6 +489,32 @@ impl Drop for RequestTracer {
             Some(message),
             None,
             TraceUsage::zero(),
+        );
+    }
+}
+
+pub(crate) fn log_upstream_refusal(
+    credential_id: u64,
+    model: &str,
+    trace_id: &str,
+    refusal: &crate::kiro::model::events::Refusal,
+) {
+    if crate::kiro::model::events::is_model_access_restricted(refusal) {
+        tracing::warn!(
+            credential_id,
+            model,
+            trace_id,
+            kind = crate::kiro::model::events::MODEL_ACCESS_RESTRICTED,
+            "上游模型访问受限"
+        );
+    } else {
+        tracing::warn!(
+            credential_id,
+            model,
+            trace_id,
+            kind = crate::kiro::model::events::CONTENT_FILTERED_STOP_REASON,
+            category = refusal.category.as_deref().unwrap_or("unknown"),
+            "上游内容过滤拒答"
         );
     }
 }
@@ -1365,7 +1395,7 @@ pub(super) async fn post_messages_with_native_reasoning(
         }
     };
 
-    tracing::debug!("Kiro request body: {}", request_body);
+    tracing::debug!(body_len = request_body.len(), "Kiro 请求已构建");
 
     // 估算输入 tokens
     let total_input_tokens = token::count_all_tokens_ref(
@@ -1676,6 +1706,16 @@ fn create_sse_stream(
                                                 if let Some((error, failure)) = upstream_event_error(&event) {
                                                     let bytes = settlement.interrupt(&mut ctx, events, &failure, &error, sent_bytes);
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
+                                                }
+                                                if let Event::Metadata(metadata) = &event
+                                                    && let Some(info) = metadata.content_filter_refusal_info()
+                                                {
+                                                    log_upstream_refusal(
+                                                        settlement.credential_id,
+                                                        &ctx.model,
+                                                        settlement.tracer.trace_id(),
+                                                        &info,
+                                                    );
                                                 }
                                                 let generated = ctx.process_kiro_event(&event);
                                                 // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
@@ -2484,10 +2524,7 @@ async fn execute_non_stream_request_inner(
                                     provider_token_usage = Some(usage);
                                 }
                                 if let Some(info) = metadata.content_filter_refusal_info() {
-                                    tracing::warn!(
-                                        "上游内容过滤拒答: {}",
-                                        crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
-                                    );
+                                    log_upstream_refusal(credential_id, model, tracer.trace_id(), &info);
                                     refusal_info = Some(info);
                                 }
                             }
@@ -3210,7 +3247,7 @@ pub async fn post_messages_cc(
         }
     };
 
-    tracing::debug!("Kiro request body: {}", request_body);
+    tracing::debug!(body_len = request_body.len(), "Kiro 请求已构建");
 
     // 计算总 input tokens
     let total_input_tokens = token::count_all_tokens_ref(

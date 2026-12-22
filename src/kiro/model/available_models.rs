@@ -15,6 +15,14 @@ pub struct ListAvailableModelsResponse {
     /// 可用模型列表
     #[serde(default, deserialize_with = "super::null_vec")]
     pub models: Vec<UpstreamModel>,
+
+    /// 下一页 token
+    #[serde(default)]
+    pub next_token: Option<String>,
+
+    /// 上游默认模型
+    #[serde(default)]
+    pub default_model: Option<UpstreamModel>,
 }
 
 /// 单个上游模型
@@ -70,10 +78,17 @@ mod tests {
                 {
                     "modelId": "claude-opus-4.6"
                 }
-            ]
+            ],
+            "nextToken": "page-2",
+            "defaultModel": {
+                "modelId": "claude-sonnet-4.5",
+                "modelName": "Claude Sonnet 4.5"
+            }
         }"#;
         let resp: ListAvailableModelsResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.models.len(), 2);
+        assert_eq!(resp.next_token.as_deref(), Some("page-2"));
+        assert_eq!(resp.default_model.as_ref().unwrap().model_id, "claude-sonnet-4.5");
 
         let first = &resp.models[0];
         assert_eq!(first.model_id, "claude-sonnet-4.5");

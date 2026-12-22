@@ -826,6 +826,42 @@ fn parse_usage_region_probe(status: u16, body: &str, api_region: &str) -> anyhow
     bail!("区域 {} 探测失败: {} {}", api_region, status, body);
 }
 
+fn next_page_token(
+    seen_tokens: &mut HashSet<String>,
+    token: Option<String>,
+) -> anyhow::Result<Option<String>> {
+    let Some(token) = token.filter(|token| !token.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if !seen_tokens.insert(token.clone()) {
+        bail!("上游分页返回重复的 nextToken");
+    }
+    Ok(Some(token))
+}
+
+fn available_models_request_body(
+    profile_arn: Option<&str>,
+    next_token: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    body.insert("origin".to_string(), serde_json::json!("KIRO_CLI"));
+    if let Some(next_token) = next_token {
+        body.insert("nextToken".to_string(), serde_json::json!(next_token));
+    }
+    if let Some(profile_arn) = profile_arn {
+        body.insert("profileArn".to_string(), serde_json::json!(profile_arn));
+    }
+    serde_json::Value::Object(body)
+}
+
+fn available_profiles_request_body(next_token: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::Map::new();
+    if let Some(next_token) = next_token {
+        body.insert("nextToken".to_string(), serde_json::json!(next_token));
+    }
+    serde_json::Value::Object(body)
+}
+
 pub(crate) async fn get_available_models(
     credentials: &KiroCredentials,
     config: &Config,
@@ -843,75 +879,89 @@ pub(crate) async fn get_available_models(
     let attempts = usage_api_attempts(credentials, &candidates);
 
     let mut last_error: Option<String> = None;
-    for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
+    'attempts: for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
         let host = api_domain.management_host(region);
         let url = available_models_url(&host, *profile_arn);
+        let mut models = Vec::new();
+        let mut default_model = None;
+        let mut seen_tokens = HashSet::new();
+        let mut next_token = None;
 
-        let mut body = serde_json::json!({"origin": "KIRO_CLI"});
-        if let Some(arn) = *profile_arn {
-            body["profileArn"] = serde_json::Value::String(arn.to_string());
-        }
-        let request = cli_management_request(
-            &client,
-            credentials,
-            config,
-            token,
-            &host,
-            url,
-            "KiroControlPlaneBearerService.ListAvailableModels",
-            body,
-        );
-        let response = request.send().await?;
-
-        let status = response.status();
-        let rate_limit_error = (status.as_u16() == 429)
-            .then(|| UpstreamRateLimitError::from_headers(response.headers()));
-        if status.is_success() {
-            let data: ListAvailableModelsResponse = response.json().await?;
-            return Ok(data);
-        }
-
-        let body_text = response.text().await.unwrap_or_default();
-        if let Some(error) = rate_limit_error {
-            return Err(error.into());
-        }
-
-        if is_unsupported_kiro_version(status.as_u16(), &body_text) {
-            bail!(
-                "当前 Kiro CLI 版本 ({}) 已不被上游支持，无法获取可用模型: {} {}",
-                config.cli_version,
-                status,
-                body_text
+        loop {
+            let request = cli_management_request(
+                &client,
+                credentials,
+                config,
+                token,
+                &host,
+                url.clone(),
+                "KiroControlPlaneBearerService.ListAvailableModels",
+                available_models_request_body(*profile_arn, next_token.as_deref()),
             );
-        }
+            let response = request.send().await?;
 
-        // 带 ARN 遇到租户兼容性错误时回退：带 profileArn → 不带 → 备用区域端点。
-        // 无 ARN 请求的 403 仍需保留原有的跨区域回退行为。
-        let should_try_next = status.as_u16() == 403
-            || should_retry_usage_api_without_profile_arn(
-                status.as_u16(),
-                &body_text,
-                *profile_arn,
-            );
-        if should_try_next && idx + 1 < attempts.len() {
-            tracing::debug!(
-                "ListAvailableModels 在 {} 返回 {}（profileArn={}），尝试下一候选",
-                region,
-                status,
-                profile_arn.is_some()
-            );
-            last_error = Some(format!("{} {}", status, body_text));
-            continue;
-        }
+            let status = response.status();
+            let rate_limit_error = (status.as_u16() == 429)
+                .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+            if status.is_success() {
+                let mut data: ListAvailableModelsResponse = response.json().await?;
+                models.append(&mut data.models);
+                if default_model.is_none() {
+                    default_model = data.default_model.clone();
+                }
+                next_token = next_page_token(&mut seen_tokens, data.next_token)?;
+                if next_token.is_some() {
+                    continue;
+                }
+                return Ok(ListAvailableModelsResponse {
+                    models,
+                    next_token: None,
+                    default_model,
+                });
+            }
 
-        let error_msg = match status.as_u16() {
-            401 => "认证失败，Token 无效或已过期",
-            403 => "权限不足，无法获取可用模型",
-            429 => "请求过于频繁，已被限流",
-            500..=599 => "服务器错误，AWS 服务暂时不可用",
-            _ => "获取可用模型失败",
-        };
-        bail!("{}: {} {}", error_msg, status, body_text);
+            let body_text = response.text().await.unwrap_or_default();
+            if let Some(error) = rate_limit_error {
+                return Err(error.into());
+            }
+
+            if is_unsupported_kiro_version(status.as_u16(), &body_text) {
+                bail!(
+                    "当前 Kiro CLI 版本 ({}) 已不被上游支持，无法获取可用模型: {} {}",
+                    config.cli_version,
+                    status,
+                    body_text
+                );
+            }
+
+            // 带 ARN 遇到租户兼容性错误时回退：带 profileArn → 不带 → 备用区域端点。
+            // 无 ARN 请求的 403 仍需保留原有的跨区域回退行为。
+            let should_try_next = status.as_u16() == 403
+                || should_retry_usage_api_without_profile_arn(
+                    status.as_u16(),
+                    &body_text,
+                    *profile_arn,
+                );
+            if should_try_next && idx + 1 < attempts.len() {
+                tracing::debug!(
+                    "ListAvailableModels 在 {} 返回 {}（profileArn={}），尝试下一候选",
+                    region,
+                    status,
+                    profile_arn.is_some()
+                );
+                last_error = Some(format!("{} {}", status, body_text));
+                continue 'attempts;
+            }
+
+            let error_msg = match status.as_u16() {
+                401 => "认证失败，Token 无效或已过期",
+                403 => "权限不足，无法获取可用模型",
+                429 => "请求过于频繁，已被限流",
+                500..=599 => "服务器错误，AWS 服务暂时不可用",
+                _ => "获取可用模型失败",
+            };
+            bail!("{}: {} {}", error_msg, status, body_text);
+        }
     }
 
     // 所有候选端点均失败（理论上循环内已 return / bail，此处为兜底）
@@ -929,7 +979,7 @@ pub(crate) async fn get_available_models(
 /// 上游接口（与其他 CLI 控制面请求相同，均使用 AWS JSON 1.0）：
 /// `POST https://q.{region}.amazonaws.com/`，请求头
 /// `x-amz-target: AmazonCodeWhispererService.ListAvailableProfiles`，
-/// `Content-Type: application/x-amz-json-1.0`，Body `{"maxResults":N}`。
+/// `Content-Type: application/x-amz-json-1.0`，通过 `nextToken` 获取全部页面。
 ///
 /// 与 [`get_usage_limits`] 一样仅在 `us-east-1` / `eu-central-1` 提供服务，
 /// 依据凭据 SSO 区域选择主端点，主端点未返回 profile 时回退到另一个端点。
@@ -948,47 +998,62 @@ pub(crate) async fn list_available_profiles(
 
     let mut last_error: Option<String> = None;
     let mut empty_seen = false;
-    for region in candidates.iter() {
+    'regions: for region in candidates.iter() {
         let host = api_domain.management_host(region);
         let url = format!("https://{}/", host);
+        let mut profiles = Vec::new();
+        let mut seen_tokens = HashSet::new();
+        let mut next_token = None;
 
-        let request = cli_management_request(
-            &client,
-            credentials,
-            config,
-            token,
-            &host,
-            url,
-            "AmazonCodeWhispererService.ListAvailableProfiles",
-            serde_json::json!({"maxResults": 10}),
-        );
-        let response = request.send().await?;
-        let status = response.status();
-        let rate_limit_error = (status.as_u16() == 429)
-            .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+        loop {
+            let request = cli_management_request(
+                &client,
+                credentials,
+                config,
+                token,
+                &host,
+                url.clone(),
+                "AmazonCodeWhispererService.ListAvailableProfiles",
+                available_profiles_request_body(next_token.as_deref()),
+            );
+            let response = request.send().await?;
+            let status = response.status();
+            let rate_limit_error = (status.as_u16() == 429)
+                .then(|| UpstreamRateLimitError::from_headers(response.headers()));
 
-        if status.is_success() {
-            let data: ListAvailableProfilesResponse = response.json().await?;
-            // 该区域无 profile 时尝试另一个区域端点（账号可能在 eu-central-1）
-            if data.first_arn().is_none() {
-                empty_seen = true;
-                continue;
+            if status.is_success() {
+                let mut data: ListAvailableProfilesResponse = response.json().await?;
+                profiles.append(&mut data.profiles);
+                next_token = next_page_token(&mut seen_tokens, data.next_token)?;
+                if next_token.is_some() {
+                    continue;
+                }
+                let data = ListAvailableProfilesResponse {
+                    profiles,
+                    next_token: None,
+                };
+                // 该区域无 profile 时尝试另一个区域端点（账号可能在 eu-central-1）
+                if data.first_arn().is_none() {
+                    empty_seen = true;
+                    continue 'regions;
+                }
+                return Ok(data);
             }
-            return Ok(data);
-        }
 
-        let body_text = response.text().await.unwrap_or_default();
-        if let Some(error) = rate_limit_error {
-            return Err(error.into());
+            let body_text = response.text().await.unwrap_or_default();
+            if let Some(error) = rate_limit_error {
+                return Err(error.into());
+            }
+            // BuilderID 账号上游固定 403 拒绝该操作：属于确定结果（无 Enterprise profile），
+            // 另一区域也会同样拒绝，直接按"无 profile"处理，避免每个请求都重查两次。
+            if is_builder_id_unsupported(status.as_u16(), &body_text) {
+                empty_seen = true;
+                break 'regions;
+            }
+            last_error = Some(format!("{} {}", status, body_text));
+            // 403 等错误继续尝试下一个候选端点
+            continue 'regions;
         }
-        // BuilderID 账号上游固定 403 拒绝该操作：属于确定结果（无 Enterprise profile），
-        // 另一区域也会同样拒绝，直接按"无 profile"处理，避免每个请求都重查两次。
-        if is_builder_id_unsupported(status.as_u16(), &body_text) {
-            empty_seen = true;
-            break;
-        }
-        last_error = Some(format!("{} {}", status, body_text));
-        // 403 等错误继续尝试下一个候选端点
     }
 
     // 没有任何端点返回 profile：若至少有一次成功但为空，视为"该账号无 Enterprise profile"
@@ -1985,6 +2050,18 @@ impl MultiTokenManager {
             .clone()
     }
 
+    pub fn model_display_name(&self, model_id: &str) -> Option<String> {
+        self.model_cache.lock().values().find_map(|entry| {
+            entry
+                .response
+                .models
+                .iter()
+                .find(|model| model.model_id.eq_ignore_ascii_case(model_id))
+                .and_then(|model| model.model_name.clone())
+                .filter(|name| !name.trim().is_empty())
+        })
+    }
+
     fn cached_model_support(&self, id: u64, model: Option<&str>) -> CachedModelSupport {
         let Some(model) = model else {
             return CachedModelSupport::Unknown;
@@ -2003,6 +2080,41 @@ impl MultiTokenManager {
         } else {
             CachedModelSupport::Unsupported
         }
+    }
+
+    fn log_model_cache_change(
+        id: u64,
+        previous: Option<&ListAvailableModelsResponse>,
+        response: &ListAvailableModelsResponse,
+    ) {
+        let Some(previous) = previous else {
+            return;
+        };
+        let previous_ids: HashSet<&str> = previous
+            .models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect();
+        let response_ids: HashSet<&str> = response
+            .models
+            .iter()
+            .map(|model| model.model_id.as_str())
+            .collect();
+        let mut added: Vec<&str> = response_ids.difference(&previous_ids).copied().collect();
+        let mut removed: Vec<&str> = previous_ids.difference(&response_ids).copied().collect();
+        if added.is_empty() && removed.is_empty() {
+            return;
+        }
+        added.sort_unstable();
+        removed.sort_unstable();
+        tracing::warn!(
+            credential_id = id,
+            added = ?added,
+            removed = ?removed,
+            previous_count = previous.models.len(),
+            current_count = response.models.len(),
+            "凭据可用模型列表发生变化"
+        );
     }
 
     async fn refresh_model_cache_for(
@@ -2026,10 +2138,22 @@ impl MultiTokenManager {
             }
         }
 
+        let previous_response = self
+            .model_cache
+            .lock()
+            .get(&id)
+            .map(|entry| entry.response.clone());
         let generation = self.model_cache_generation(id);
         let epoch = self.model_cache_epoch.load(Ordering::Relaxed);
         let _permit = self.model_refresh_semaphore.acquire().await?;
-        let response = self.fetch_available_models(id).await?;
+        let response = match self.fetch_available_models(id).await {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(credential_id = id, error = %error, "凭据模型列表刷新失败");
+                return Err(error);
+            }
+        };
+        Self::log_model_cache_change(id, previous_response.as_ref(), &response);
 
         let generations = self.model_cache_generations.lock();
         if generation == generations.get(&id).copied().unwrap_or(0) {
@@ -9028,6 +9152,8 @@ mod tests {
                     token_limits: None,
                 })
                 .collect(),
+            next_token: None,
+            default_model: None,
         }
     }
 
@@ -10674,6 +10800,30 @@ mod fork_scheduler_tests {
 mod management_transport_tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[test]
+    fn management_pagination_bodies_match_cli_field_order() {
+        assert_eq!(available_models_request_body(None, None).to_string(), r#"{"origin":"KIRO_CLI"}"#);
+        assert_eq!(
+            available_models_request_body(Some("arn:test"), Some("page-2")).to_string(),
+            r#"{"origin":"KIRO_CLI","nextToken":"page-2","profileArn":"arn:test"}"#
+        );
+        assert_eq!(available_profiles_request_body(None).to_string(), "{}");
+        assert_eq!(
+            available_profiles_request_body(Some("page-2")).to_string(),
+            r#"{"nextToken":"page-2"}"#
+        );
+    }
+
+    #[test]
+    fn management_pagination_stops_on_empty_and_rejects_repeated_tokens() {
+        let mut seen = HashSet::new();
+        assert_eq!(next_page_token(&mut seen, None).unwrap(), None);
+        assert_eq!(next_page_token(&mut seen, Some(String::new())).unwrap(), None);
+        assert_eq!(next_page_token(&mut seen, Some("page-2".into())).unwrap(), Some("page-2".into()));
+        assert!(next_page_token(&mut seen, Some("page-2".into())).is_err());
+        assert_eq!(next_page_token(&mut seen, Some("page-3".into())).unwrap(), Some("page-3".into()));
+    }
 
     #[test]
     fn region_probe_distinguishes_version_rejection_from_wrong_region() {
