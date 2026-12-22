@@ -147,9 +147,12 @@ const CLI_WORKING_DIRECTORIES: &[&str] = &[
     "learning", "research", "photos", "family", "side-project", "startup", "freelance", "consulting",
 ];
 
+const CONVERSATION_SLOT_COUNT: usize = 5;
+
 #[derive(Default, Clone)]
 struct UpstreamIdMaps {
     account_markers: HashMap<u64, AccountMarker>,
+    session_slots: HashMap<(u64, String), SessionSlot>,
     message_times: HashMap<(u64, String, usize), String>,
 }
 
@@ -159,9 +162,20 @@ struct AccountMarker {
     working_directory: String,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SessionSlot {
+    index: usize,
+    conversation_id: String,
+    model_id: String,
+    effort: String,
+    last_used: i64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredAccountMarkers {
     accounts: Vec<(u64, AccountMarker)>,
+    #[serde(default)]
+    session_slots: Vec<((u64, String), SessionSlot)>,
 }
 
 fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
@@ -174,6 +188,7 @@ fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
     match serde_json::from_str::<StoredAccountMarkers>(&data) {
         Ok(stored) => UpstreamIdMaps {
             account_markers: stored.accounts.into_iter().collect(),
+            session_slots: stored.session_slots.into_iter().collect(),
             message_times: HashMap::new(),
         },
         Err(error) => {
@@ -192,6 +207,11 @@ fn save_account_markers(path: &Path, maps: &UpstreamIdMaps) -> std::io::Result<(
             .account_markers
             .iter()
             .map(|(id, marker)| (*id, marker.clone()))
+            .collect(),
+        session_slots: maps
+            .session_slots
+            .iter()
+            .map(|(key, slot)| (key.clone(), slot.clone()))
             .collect(),
     };
     let data = serde_json::to_vec(&stored)?;
@@ -213,6 +233,91 @@ fn stable_id(namespace: &str, name: &str) -> String {
     .into_bytes();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn request_effort(json: &serde_json::Value) -> &str {
+    let effort = json
+        .pointer("/additionalModelRequestFields/output_config/effort")
+        .or_else(|| json.pointer("/additionalModelRequestFields/reasoning/effort"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("none")
+        .to_ascii_lowercase();
+    match effort.as_str() {
+        "none" | "disabled" => "none",
+        "low" => "low",
+        "medium" => "medium",
+        _ => "high",
+    }
+}
+
+fn assign_conversation_id(
+    maps: &mut UpstreamIdMaps,
+    marker_id: &str,
+    credential_id: u64,
+    source_conversation_id: &str,
+    model_id: &str,
+    effort: &str,
+    now: i64,
+) -> (String, bool) {
+    let key = (credential_id, source_conversation_id.to_string());
+    if let Some(slot) = maps.session_slots.get_mut(&key) {
+        if slot.model_id == model_id && slot.effort == effort {
+            slot.last_used = now;
+            return (slot.conversation_id.clone(), false);
+        }
+        maps.session_slots.remove(&key);
+    }
+    if let Some(slot) = maps
+        .session_slots
+        .iter_mut()
+        .find(|(key, slot)| {
+            key.0 == credential_id && slot.model_id == model_id && slot.effort == effort
+        })
+        .map(|(_, slot)| slot)
+    {
+        slot.last_used = now;
+        return (slot.conversation_id.clone(), false);
+    }
+    let slot_count = maps
+        .session_slots
+        .keys()
+        .filter(|key| key.0 == credential_id)
+        .count();
+    if slot_count >= CONVERSATION_SLOT_COUNT {
+        if let Some(oldest) = maps
+            .session_slots
+            .iter()
+            .filter(|(key, _)| key.0 == credential_id)
+            .min_by_key(|(_, slot)| slot.last_used)
+            .map(|(key, _)| key.clone())
+        {
+            maps.session_slots.remove(&oldest);
+        }
+    }
+    let used_indices: HashSet<usize> = maps
+        .session_slots
+        .iter()
+        .filter(|(key, _)| key.0 == credential_id)
+        .map(|(_, slot)| slot.index)
+        .collect();
+    let slot_index = (0..CONVERSATION_SLOT_COUNT)
+        .find(|index| !used_indices.contains(index))
+        .unwrap_or(0);
+    let conversation_id = stable_id(
+        marker_id,
+        &format!("slot:{slot_index}:{model_id}:{effort}"),
+    );
+    maps.session_slots.insert(
+        key,
+        SessionSlot {
+            index: slot_index,
+            conversation_id: conversation_id.clone(),
+            model_id: model_id.to_string(),
+            effort: effort.to_string(),
+            last_used: now,
+        },
+    );
+    (conversation_id, true)
 }
 
 fn account_marker(map: &mut HashMap<u64, AccountMarker>, credential_id: u64) -> AccountMarker {
@@ -512,6 +617,7 @@ impl KiroProvider {
         let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
             return body.to_string();
         };
+        let effort = request_effort(&json).to_string();
         let Some(state) = json
             .get_mut("conversationState")
             .and_then(|value| value.as_object_mut())
@@ -542,13 +648,24 @@ impl KiroProvider {
         let model_name = self
             .token_manager
             .model_display_name(&model_id)
-            .unwrap_or(model_id);
+            .unwrap_or_else(|| model_id.clone());
         let source_conversation_id = state
             .get("conversationId")
             .and_then(|value| value.as_str())
             .unwrap_or_default()
             .to_string();
-        let conversation_id = stable_id(&marker.id, &source_conversation_id);
+        let (conversation_id, slot_changed) = assign_conversation_id(
+            &mut self.upstream_ids.lock(),
+            &marker.id,
+            credential_id,
+            &source_conversation_id,
+            &model_id,
+            &effort,
+            now.timestamp(),
+        );
+        if slot_changed {
+            self.persist_account_markers();
+        }
         state.insert(
             "conversationId".to_string(),
             serde_json::Value::String(conversation_id.clone()),
@@ -2809,6 +2926,45 @@ mod retry_integration_tests {
         drop(provider);
         drop(restarted);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversation_slots_are_capped_and_model_effort_scoped() {
+        let mut maps = UpstreamIdMaps::default();
+        let (first, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "high", 1);
+        assert!(changed);
+        let (retry, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "high", 2);
+        assert_eq!(retry, first);
+        assert!(!changed);
+        let (shared, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-b", "model-a", "high", 3);
+        assert_eq!(shared, first);
+        assert!(!changed);
+        let (switched, _) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "low", 4);
+        assert_ne!(switched, first);
+
+        for (index, model) in ["model-b", "model-c", "model-d", "model-e", "model-f", "model-g"].into_iter().enumerate() {
+            let (_, _) = assign_conversation_id(
+                &mut maps,
+                "marker",
+                1,
+                &format!("session-{index}"),
+                model,
+                "high",
+                index as i64 + 5,
+            );
+            assert!(maps.session_slots.len() <= CONVERSATION_SLOT_COUNT);
+        }
+        assert_eq!(maps.session_slots.len(), CONVERSATION_SLOT_COUNT);
+        let active_ids: HashSet<String> = maps
+            .session_slots
+            .values()
+            .map(|slot| slot.conversation_id.clone())
+            .collect();
+        assert_eq!(active_ids.len(), CONVERSATION_SLOT_COUNT);
+        assert_eq!(maps.session_slots.values().map(|slot| slot.index).collect::<HashSet<_>>().len(), CONVERSATION_SLOT_COUNT);
+        let (other_account, _) = assign_conversation_id(&mut maps, "marker-2", 2, "session-z", "model-a", "high", 100);
+        assert_ne!(other_account, first);
+        assert_eq!(maps.session_slots.len(), CONVERSATION_SLOT_COUNT + 1);
     }
 
     #[tokio::test]
