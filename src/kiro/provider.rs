@@ -186,10 +186,23 @@ fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
         return UpstreamIdMaps::default();
     };
     match serde_json::from_str::<StoredAccountMarkers>(&data) {
-        Ok(stored) => UpstreamIdMaps {
-            account_markers: stored.accounts.into_iter().collect(),
-            session_slots: stored.session_slots.into_iter().collect(),
-            message_times: HashMap::new(),
+        Ok(stored) => {
+            let account_markers: HashMap<u64, AccountMarker> =
+                stored.accounts.into_iter().collect();
+            let session_slots = stored
+                .session_slots
+                .into_iter()
+                .filter_map(|(key, mut slot)| {
+                    let marker = account_markers.get(&key.0)?;
+                    slot.conversation_id = stable_id(&marker.id, &format!("slot:{}", slot.index));
+                    Some((key, slot))
+                })
+                .collect();
+            UpstreamIdMaps {
+                account_markers,
+                session_slots,
+                message_times: HashMap::new(),
+            }
         },
         Err(error) => {
             tracing::warn!(path = %path.display(), error = %error, "账号标记文件无效，使用空状态");
@@ -235,6 +248,14 @@ fn stable_id(namespace: &str, name: &str) -> String {
     uuid::Uuid::from_bytes(bytes).to_string()
 }
 
+fn conversation_group(credential_id: u64) -> &'static str {
+    if credential_id % 2 == 0 {
+        "five_slots"
+    } else {
+        "account"
+    }
+}
+
 fn request_effort(json: &serde_json::Value) -> &str {
     let effort = json
         .pointer("/additionalModelRequestFields/output_config/effort")
@@ -259,6 +280,10 @@ fn assign_conversation_id(
     effort: &str,
     now: i64,
 ) -> (String, bool) {
+    if conversation_group(credential_id) == "account" {
+        return (stable_id(marker_id, "conversation"), false);
+    }
+
     let key = (credential_id, source_conversation_id.to_string());
     if let Some(slot) = maps.session_slots.get_mut(&key) {
         if slot.model_id == model_id && slot.effort == effort {
@@ -303,10 +328,7 @@ fn assign_conversation_id(
     let slot_index = (0..CONVERSATION_SLOT_COUNT)
         .find(|index| !used_indices.contains(index))
         .unwrap_or(0);
-    let conversation_id = stable_id(
-        marker_id,
-        &format!("slot:{slot_index}:{model_id}:{effort}"),
-    );
+    let conversation_id = stable_id(marker_id, &format!("slot:{slot_index}"));
     maps.session_slots.insert(
         key,
         SessionSlot {
@@ -495,6 +517,7 @@ fn log_cli_request_summary(
     });
     tracing::info!(
         credential_id,
+        conversation_group = conversation_group(credential_id),
         trace_id = trace_id.unwrap_or(""),
         model = state
             .pointer("/currentMessage/userInputMessage/modelId")
@@ -2884,15 +2907,25 @@ mod retry_integration_tests {
         let body = r#"{"conversationState":{"conversationId":"client-derived","history":[{"userInputMessage":{"content":"<client_system_prompt>\nquestion\n</client_system_prompt>","userInputMessageContext":{"envState":{"operatingSystem":"macos","currentWorkingDirectory":"/app"}}}},{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}},{"assistantResponseMessage":{"content":"real answer"}}],"currentMessage":{"userInputMessage":{"content":"next","modelId":"test-model","userInputMessageContext":{"envState":{"operatingSystem":"macos","currentWorkingDirectory":"/app"}}}}}}"#;
         let first = provider.prepare_cli_request(1, body, Some("test-trace"));
         let retry = provider.prepare_cli_request(1, body, Some("test-trace"));
+        let other_session = body
+            .replace("client-derived", "another-client-session")
+            .replace("test-model", "other-model")
+            .replace(
+                r#"{"conversationState""#,
+                r#"{"additionalModelRequestFields":{"output_config":{"effort":"low"}},"conversationState""#,
+            );
+        let other_session = provider.prepare_cli_request(1, &other_session, Some("test-trace"));
         let other_account = provider.prepare_cli_request(2, body, Some("test-trace"));
 
         let value: serde_json::Value = serde_json::from_str(&first).unwrap();
         let retry_value: serde_json::Value = serde_json::from_str(&retry).unwrap();
+        let other_session: serde_json::Value = serde_json::from_str(&other_session).unwrap();
         let other: serde_json::Value = serde_json::from_str(&other_account).unwrap();
         let state = &value["conversationState"];
         let other_state = &other["conversationState"];
         let conversation_id = state["conversationId"].as_str().unwrap();
         assert_eq!(conversation_id, retry_value["conversationState"]["conversationId"].as_str().unwrap());
+        assert_eq!(conversation_id, other_session["conversationState"]["conversationId"].as_str().unwrap());
         assert_ne!(conversation_id, "client-derived");
         assert_ne!(conversation_id, other_state["conversationId"].as_str().unwrap());
         assert_eq!(uuid::Uuid::parse_str(conversation_id).unwrap().get_version(), Some(uuid::Version::Random));
@@ -2921,6 +2954,8 @@ mod retry_integration_tests {
         let restored: serde_json::Value = serde_json::from_str(&restarted.prepare_cli_request(1, body, Some("test-trace"))).unwrap();
         let restored_state = &restored["conversationState"];
         assert_eq!(restored_state["conversationId"].as_str(), Some(conversation_id));
+        let restored_other: serde_json::Value = serde_json::from_str(&restarted.prepare_cli_request(2, body, Some("test-trace"))).unwrap();
+        assert_eq!(restored_other["conversationState"]["conversationId"].as_str(), other_state["conversationId"].as_str());
         assert_eq!(restored_state["history"][2]["assistantResponseMessage"]["messageId"].as_str(), Some(message_id));
         assert_eq!(restored_state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
         let persisted = std::fs::read_to_string(dir.join("account_markers.json")).unwrap();
@@ -2937,42 +2972,56 @@ mod retry_integration_tests {
     }
 
     #[test]
-    fn conversation_slots_are_capped_and_model_effort_scoped() {
-        let mut maps = UpstreamIdMaps::default();
-        let (first, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "high", 1);
-        assert!(changed);
-        let (retry, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "high", 2);
-        assert_eq!(retry, first);
-        assert!(!changed);
-        let (shared, changed) = assign_conversation_id(&mut maps, "marker", 1, "session-b", "model-a", "high", 3);
-        assert_eq!(shared, first);
-        assert!(!changed);
-        let (switched, _) = assign_conversation_id(&mut maps, "marker", 1, "session-a", "model-a", "low", 4);
-        assert_ne!(switched, first);
+    fn conversation_ab_groups_have_stable_expected_limits() {
+        assert_eq!(conversation_group(1), "account");
+        assert_eq!(conversation_group(2), "five_slots");
 
-        for (index, model) in ["model-b", "model-c", "model-d", "model-e", "model-f", "model-g"].into_iter().enumerate() {
-            let (_, _) = assign_conversation_id(
+        let mut maps = UpstreamIdMaps::default();
+        let mut account_ids = HashSet::new();
+        for index in 0..8 {
+            let (id, _) = assign_conversation_id(
                 &mut maps,
-                "marker",
+                "account-marker",
                 1,
+                &format!("session-{index}"),
+                &format!("model-{index}"),
+                "high",
+                index,
+            );
+            account_ids.insert(id);
+        }
+        assert_eq!(account_ids.len(), 1);
+        assert!(maps.session_slots.is_empty());
+
+        let (first, _) = assign_conversation_id(&mut maps, "slot-marker", 2, "session-a", "model-a", "high", 1);
+        let (retry, _) = assign_conversation_id(&mut maps, "slot-marker", 2, "session-a", "model-a", "high", 2);
+        assert_eq!(retry, first);
+        let (switched, _) = assign_conversation_id(&mut maps, "slot-marker", 2, "session-a", "model-a", "low", 3);
+        assert_eq!(switched, first);
+
+        let mut slot_ids = HashSet::from([first]);
+        for (index, model) in ["model-b", "model-c", "model-d", "model-e", "model-f", "model-g"].into_iter().enumerate() {
+            let (id, _) = assign_conversation_id(
+                &mut maps,
+                "slot-marker",
+                2,
                 &format!("session-{index}"),
                 model,
                 "high",
-                index as i64 + 5,
+                index as i64 + 4,
             );
+            slot_ids.insert(id);
             assert!(maps.session_slots.len() <= CONVERSATION_SLOT_COUNT);
+            assert!(slot_ids.len() <= CONVERSATION_SLOT_COUNT);
         }
-        assert_eq!(maps.session_slots.len(), CONVERSATION_SLOT_COUNT);
+        assert_eq!(slot_ids.len(), CONVERSATION_SLOT_COUNT);
         let active_ids: HashSet<String> = maps
             .session_slots
             .values()
             .map(|slot| slot.conversation_id.clone())
             .collect();
-        assert_eq!(active_ids.len(), CONVERSATION_SLOT_COUNT);
-        assert_eq!(maps.session_slots.values().map(|slot| slot.index).collect::<HashSet<_>>().len(), CONVERSATION_SLOT_COUNT);
-        let (other_account, _) = assign_conversation_id(&mut maps, "marker-2", 2, "session-z", "model-a", "high", 100);
-        assert_ne!(other_account, first);
-        assert_eq!(maps.session_slots.len(), CONVERSATION_SLOT_COUNT + 1);
+        assert_eq!(active_ids, slot_ids);
+        assert!(!account_ids.contains(active_ids.iter().next().unwrap()));
     }
 
     #[tokio::test]
