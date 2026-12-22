@@ -1020,10 +1020,6 @@ impl KiroProvider {
                 .unwrap_or(0)
                 + 1;
             sent_attempts_per_credential.insert(ctx.id, credential_attempt);
-            let invocation_id = invocation_ids
-                .entry(ctx.id)
-                .or_insert_with(|| uuid::Uuid::new_v4().to_string())
-                .clone();
 
             let endpoint = match self.endpoint_for(&ctx.credentials) {
                 Ok(e) => e,
@@ -1052,6 +1048,14 @@ impl KiroProvider {
                 }
             };
             let endpoint_name = endpoint.name();
+            let invocation_id = if endpoint_name == "cli" {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                invocation_ids
+                    .entry(ctx.id)
+                    .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone()
+            };
 
             let rctx = RequestContext {
                 credentials: &ctx.credentials,
@@ -1605,10 +1609,6 @@ impl KiroProvider {
                 .unwrap_or(0)
                 + 1;
             sent_attempts_per_credential.insert(ctx.id, credential_attempt);
-            let invocation_id = invocation_ids
-                .entry(ctx.id)
-                .or_insert_with(|| uuid::Uuid::new_v4().to_string())
-                .clone();
 
             let endpoint = match self.endpoint_for(&ctx.credentials) {
                 Ok(e) => e,
@@ -1636,6 +1636,14 @@ impl KiroProvider {
                 }
             };
             let endpoint_name = endpoint.name();
+            let invocation_id = if endpoint_name == "cli" {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                invocation_ids
+                    .entry(ctx.id)
+                    .or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                    .clone()
+            };
 
             let mut rctx = RequestContext {
                 credentials: &ctx.credentials,

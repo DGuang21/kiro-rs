@@ -89,13 +89,13 @@ impl KiroEndpoint for CliEndpoint {
         }
         req = req.header(
             "x-amzn-kiro-attempt",
-            format!("{};max={}", ctx.attempt, ctx.max_attempts),
+            format!("1;max={}", ctx.max_attempts),
         );
         if ctx.has_conversation_history {
             req = req.header("x-amzn-kiro-fallback", "0;max=0");
         }
         req.header("Authorization", format!("Bearer {}", ctx.token))
-        .header("amz-sdk-request", ctx.sdk_request_header())
+        .header("amz-sdk-request", format!("attempt=1; max={}", ctx.max_attempts))
         .header("amz-sdk-invocation-id", ctx.invocation_id)
         .header("accept", "*/*")
         .header("accept-encoding", "gzip")
@@ -122,10 +122,10 @@ impl KiroEndpoint for CliEndpoint {
         }
         req.header(
             "x-amzn-kiro-attempt",
-            format!("{};max={}", ctx.attempt, ctx.max_attempts),
+            format!("1;max={}", ctx.max_attempts),
         )
         .header("Authorization", format!("Bearer {}", ctx.token))
-        .header("amz-sdk-request", ctx.sdk_request_header())
+        .header("amz-sdk-request", format!("attempt=1; max={}", ctx.max_attempts))
         .header("amz-sdk-invocation-id", ctx.invocation_id)
         .header("accept", "*/*")
         .header("accept-encoding", "gzip")
@@ -350,9 +350,8 @@ mod tests {
         );
         assert_eq!(request.headers()["amz-sdk-invocation-id"], "invocation");
         let request_metadata = request.headers()["amz-sdk-request"].to_str().unwrap();
-        assert!(request_metadata.starts_with("ttl="));
-        assert!(request_metadata.ends_with("; attempt=2; max=3"));
-        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "2;max=3");
+        assert!(request_metadata.ends_with("attempt=1; max=3"));
+        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "1;max=3");
         assert!(!request.headers().contains_key("x-amzn-kiro-fallback"));
     }
 
