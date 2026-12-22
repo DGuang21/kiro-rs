@@ -452,6 +452,12 @@ export async function setProxyEnabled(id: number, enabled: boolean): Promise<Suc
   return data
 }
 
+// 修改代理分组；null 表示移入公共池
+export async function setProxyGroup(id: number, group: string | null): Promise<SuccessResponse> {
+  const { data } = await api.put<SuccessResponse>(`/proxy-pool/${id}/group`, { group })
+  return data
+}
+
 // 分配代理给凭据
 export async function assignProxyToCredential(
   credentialId: number,

@@ -64,7 +64,7 @@ use super::types::{
     SetSessionAffinityConfigRequest, SetUpdateConfigRequest, StartIdcLoginRequest,
     StartIdcLoginResponse, StartSocialLoginRequest, StartSocialLoginResponse,
     ToolCompatibilityConfig, UpdateCheckInfo, UpdateConfigResponse, UpdateCredentialRequest,
-    UpdateRefreshTokenRequest,
+    UpdateProxyGroupRequest, UpdateRefreshTokenRequest,
     RefusalFallbackConfigResponse, SetRefusalFallbackConfigRequest,
 };
 
@@ -334,6 +334,8 @@ pub struct AdminService {
     known_endpoints: HashSet<String>,
     /// 代理 IP 池管理器
     proxy_pool: ProxyPoolManager,
+    /// 各分组轮询分配的游标，避免同组凭据集中落到同一个代理。
+    proxy_assignment_cursors: Mutex<HashMap<String, usize>>,
     /// 在线镜像更新运行时配置
     update_config: Mutex<RuntimeUpdateConfig>,
     /// 凭据 metadata schema；设置页修改后即时生效。
@@ -702,6 +704,7 @@ impl AdminService {
             cache_path,
             known_endpoints: known_endpoints.into_iter().collect(),
             proxy_pool: ProxyPoolManager::new(proxy_pool_path, token_manager_tls_backend),
+            proxy_assignment_cursors: Mutex::new(HashMap::new()),
             update_config: Mutex::new(update_config),
             credential_metadata_schema: Mutex::new(credential_metadata_schema),
             update_check_cache: Mutex::new(None),
@@ -2185,9 +2188,22 @@ impl AdminService {
     ///   订阅信息留待首次请求时按需获取。
     async fn add_credential_inner(
         &self,
-        req: AddCredentialRequest,
+        mut req: AddCredentialRequest,
         fetch_balance: bool,
     ) -> Result<AddCredentialResponse, AdminServiceError> {
+        let auto_assigned_proxy = if req
+            .proxy_url
+            .as_deref()
+            .is_none_or(|url| url.trim().is_empty())
+        {
+            self.next_proxy_url_for_groups(&req.groups)
+        } else {
+            None
+        };
+        if auto_assigned_proxy.is_some() {
+            req.proxy_url = auto_assigned_proxy.clone();
+        }
+
         validate_credential_metadata(&req.metadata, &self.credential_metadata_schema.lock())
             .map_err(|error| AdminServiceError::InvalidCredential(error.to_string()))?;
         // 校验端点名：未指定则默认合法，指定则必须已注册
@@ -2273,7 +2289,7 @@ impl AdminService {
             proxy_url: req.proxy_url,
             proxy_username: req.proxy_username,
             proxy_password: req.proxy_password,
-            proxy_auto_assigned: false,
+            proxy_auto_assigned: auto_assigned_proxy.is_some(),
             proxy_temporary_direct: false,
             disabled: false, // 新添加的凭据默认启用
             disabled_reason: None,
@@ -3927,6 +3943,7 @@ impl AdminService {
                     id: p.id,
                     url: p.url,
                     label: p.label,
+                    group: p.group,
                     enabled: p.enabled,
                     credential_count: count,
                     health: p.health,
@@ -3950,15 +3967,17 @@ impl AdminService {
         &self,
         url: String,
         label: Option<String>,
+        group: Option<String>,
     ) -> Result<ProxyPoolEntry, AdminServiceError> {
         let entry = self
             .proxy_pool
-            .add(url, label)
+            .add(url, label, group)
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
         Ok(ProxyPoolEntry {
             id: entry.id,
             url: entry.url,
             label: entry.label,
+            group: entry.group,
             enabled: entry.enabled,
             credential_count: 0,
             health: entry.health,
@@ -3975,13 +3994,14 @@ impl AdminService {
         &self,
         req: BatchAddProxyRequest,
     ) -> (Vec<ProxyPoolEntry>, Vec<String>) {
-        let (added, errors) = self.proxy_pool.batch_add(req.urls);
+        let (added, errors) = self.proxy_pool.batch_add(req.urls, req.group);
         let result = added
             .into_iter()
             .map(|e| ProxyPoolEntry {
                 id: e.id,
                 url: e.url,
                 label: e.label,
+                group: e.group,
                 enabled: e.enabled,
                 credential_count: 0,
                 health: e.health,
@@ -4011,6 +4031,17 @@ impl AdminService {
     pub fn set_proxy_enabled(&self, id: u64, enabled: bool) -> Result<(), AdminServiceError> {
         self.proxy_pool
             .set_enabled(id, enabled)
+            .map_err(|_| AdminServiceError::NotFound { id })
+    }
+
+    /// 修改代理的专属分组；None 表示移入公共池。
+    pub fn set_proxy_group(
+        &self,
+        id: u64,
+        req: UpdateProxyGroupRequest,
+    ) -> Result<(), AdminServiceError> {
+        self.proxy_pool
+            .set_group(id, req.group)
             .map_err(|_| AdminServiceError::NotFound { id })
     }
 
@@ -4146,13 +4177,12 @@ impl AdminService {
             return ProxyRotationResponse::default();
         }
 
-        let available = self.proxy_pool.assignable_urls();
         let credentials = self.token_manager.credential_proxy_snapshot();
 
         let mut result = ProxyRotationResponse::default();
         let mut updates: Vec<ProxyRotationUpdate> = Vec::new();
-        // 轮换目标在可用代理间轮转，避免所有凭据挤到同一个代理上
-        let mut cursor = 0usize;
+        // 各分组独立轮转，避免同组凭据集中到一个代理，也避免跨组出口混用。
+        let mut cursors: HashMap<String, usize> = HashMap::new();
         // 无可用代理的凭据汇总后只记一条日志：这类凭据可能成批出现（例如整批账号
         // 共用一个失效代理），逐条打 ERROR 会把日志刷满
         let mut unresolved_ids: Vec<u64> = Vec::new();
@@ -4162,6 +4192,8 @@ impl AdminService {
             if cred.disabled {
                 continue;
             }
+            let (group, available) = self.assignable_proxy_urls_for_groups(&cred.groups);
+            let cursor = cursors.entry(group).or_insert(0);
             let update = |target| ProxyRotationUpdate {
                 id: cred.id,
                 target,
@@ -4184,8 +4216,8 @@ impl AdminService {
                     }
                     // 当前直连。仅回收「自动回退直连」的凭据，用户显式配置的直连不动
                     if cred.explicit_direct && cred.auto_assigned && !available.is_empty() {
-                        let target = available[cursor % available.len()].clone();
-                        cursor += 1;
+                        let target = available[*cursor % available.len()].clone();
+                        *cursor += 1;
                         tracing::info!(
                             "凭据 #{} 此前因无可用代理回退直连，准备改回代理: {}",
                             cred.id,
@@ -4208,13 +4240,13 @@ impl AdminService {
             // 从 cursor 起找第一个不等于当前地址的可用代理；命中后把 cursor 推到它之后，
             // 让后续凭据继续往下轮转，避免都落到同一个代理上
             let target = (0..available.len()).find_map(|offset| {
-                let index = (cursor + offset) % available.len();
+                let index = (*cursor + offset) % available.len();
                 (available[index] != current_url).then(|| (index, available[index].clone()))
             });
 
             match target {
                 Some((index, url)) => {
-                    cursor = index + 1;
+                    *cursor = index + 1;
                     tracing::warn!(
                         "凭据 #{} 在用代理不可用，准备轮换: {} -> {}",
                         cred.id,
@@ -4307,6 +4339,32 @@ impl AdminService {
         self.rotate_unavailable_credential_proxies()
     }
 
+    /// 同组代理优先；没有可用的同组代理时回退到公共池。
+    fn assignable_proxy_urls_for_groups(&self, groups: &[String]) -> (String, Vec<String>) {
+        for group in groups {
+            let urls = self.proxy_pool.assignable_urls_for_group(Some(group));
+            if !urls.is_empty() {
+                return (group.clone(), urls);
+            }
+        }
+        (
+            String::new(),
+            self.proxy_pool.assignable_urls_for_group(None),
+        )
+    }
+
+    fn next_proxy_url_for_groups(&self, groups: &[String]) -> Option<String> {
+        let (group, urls) = self.assignable_proxy_urls_for_groups(groups);
+        if urls.is_empty() {
+            return None;
+        }
+        let mut cursors = self.proxy_assignment_cursors.lock();
+        let cursor = cursors.entry(group).or_insert(0);
+        let url = urls[*cursor % urls.len()].clone();
+        *cursor = cursor.wrapping_add(1);
+        Some(url)
+    }
+
     /// 将可用代理（已启用且非 Unhealthy）按轮询方式批量分配给凭据
     ///
     /// - `credential_ids` 为 None 时对全部凭据分配
@@ -4315,8 +4373,7 @@ impl AdminService {
         &self,
         credential_ids: Option<Vec<u64>>,
     ) -> Result<AssignRoundRobinResponse, AdminServiceError> {
-        let urls = self.proxy_pool.assignable_urls();
-        if urls.is_empty() {
+        if self.proxy_pool.assignable_urls().is_empty() {
             return Err(AdminServiceError::InvalidCredential(
                 "没有可用代理（需已启用且健康检查未失败）".to_string(),
             ));
@@ -4332,16 +4389,26 @@ impl AdminService {
                 .map(|c| c.id)
                 .collect(),
         };
+        let groups_by_id: HashMap<u64, Vec<String>> = self
+            .token_manager
+            .clone_all_credentials()
+            .into_iter()
+            .map(|credential| (credential.id.unwrap_or_default(), credential.groups))
+            .collect();
 
         let mut assigned = 0;
-        for (i, cred_id) in target_ids.iter().enumerate() {
-            let url = urls[i % urls.len()].clone();
+        let mut used_urls = HashSet::new();
+        for cred_id in target_ids {
+            let groups = groups_by_id.get(&cred_id).map(Vec::as_slice).unwrap_or(&[]);
+            let Some(url) = self.next_proxy_url_for_groups(groups) else {
+                continue;
+            };
             if self
                 .token_manager
                 .update_credential(
-                    *cred_id,
+                    cred_id,
                     None,
-                    Some(Some(url)),
+                    Some(Some(url.clone())),
                     None,
                     None,
                     None,
@@ -4352,12 +4419,13 @@ impl AdminService {
                 .is_ok()
             {
                 assigned += 1;
+                used_urls.insert(url);
             }
         }
 
         Ok(AssignRoundRobinResponse {
             assigned,
-            proxy_count: urls.len(),
+            proxy_count: used_urls.len(),
         })
     }
 
@@ -4455,17 +4523,11 @@ impl AdminService {
             return Ok((purchased, 0));
         }
 
-        // 代理池可分配 URL（轮询）；为空则不分配（用全局配置）
-        let proxy_urls = self.proxy_pool.assignable_urls();
         let (auth_region, api_region) = api_key_credential_regions(cfg.platform, kiro_ceo_zone);
 
         let mut imported = 0u32;
-        for (i, key) in keys.iter().enumerate() {
-            let proxy_url = if proxy_urls.is_empty() {
-                None
-            } else {
-                Some(proxy_urls[i % proxy_urls.len()].clone())
-            };
+        for key in &keys {
+            let proxy_url = self.next_proxy_url_for_groups(&groups);
             let req = build_api_key_credential_request(
                 key.clone(),
                 proxy_url,
@@ -4517,12 +4579,7 @@ impl AdminService {
         }
 
         self.token_manager.ensure_credential_id_allocation()?;
-        let proxy_urls = self.proxy_pool.assignable_urls();
-        let proxy_url = if proxy_urls.is_empty() {
-            None
-        } else {
-            Some(proxy_urls[fastrand::usize(0..proxy_urls.len())].clone())
-        };
+        let proxy_url = self.next_proxy_url_for_groups(&cfg.groups);
         let auto_detected = zone.is_none();
         let zone = match zone {
             Some(zone) => zone,
@@ -5763,6 +5820,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proxy_assignment_and_rotation_respect_credential_groups() {
+        let creds = vec![
+            KiroCredentials {
+                proxy_url: Some("socks5://10.0.0.2:1080".to_string()),
+                groups: vec!["alpha".to_string()],
+                ..KiroCredentials::default()
+            },
+            KiroCredentials {
+                proxy_url: Some("socks5://10.0.0.2:1080".to_string()),
+                groups: vec!["beta".to_string()],
+                ..KiroCredentials::default()
+            },
+            KiroCredentials {
+                proxy_url: Some("socks5://10.0.0.2:1080".to_string()),
+                groups: vec!["missing".to_string()],
+                ..KiroCredentials::default()
+            },
+        ];
+        let service = proxy_rotation_service(creds, None, true, false);
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.3:1080".to_string(), None, Some("alpha".to_string()))
+            .unwrap();
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.4:1080".to_string(), None, Some("beta".to_string()))
+            .unwrap();
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.5:1080".to_string(), None, None)
+            .unwrap();
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.6:1080".to_string(), None, None)
+            .unwrap();
+
+        assert_eq!(service.assign_proxies_round_robin(None).unwrap().assigned, 3);
+        assert_eq!(credential_proxy_url(&service, 1).as_deref(), Some("socks5://10.0.0.3:1080"));
+        assert_eq!(credential_proxy_url(&service, 2).as_deref(), Some("socks5://10.0.0.4:1080"));
+        assert_eq!(credential_proxy_url(&service, 3).as_deref(), Some("socks5://10.0.0.5:1080"));
+
+        service.assign_proxies_round_robin(None).unwrap();
+        assert_eq!(credential_proxy_url(&service, 3).as_deref(), Some("socks5://10.0.0.6:1080"));
+
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.7:1080".to_string(), None, Some("alpha".to_string()))
+            .unwrap();
+        service
+            .proxy_pool
+            .add("socks5://10.0.0.8:1080".to_string(), None, Some("beta".to_string()))
+            .unwrap();
+        for id in [1, 2] {
+            let current = service.token_manager.clone_credential(id).unwrap();
+            let bad = current.proxy_url.unwrap();
+            mark_proxy_unhealthy(&service, &bad);
+        }
+
+        assert_eq!(service.rotate_unavailable_credential_proxies().rotated, 2);
+        assert_eq!(credential_proxy_url(&service, 1).as_deref(), Some("socks5://10.0.0.7:1080"));
+        assert_eq!(credential_proxy_url(&service, 2).as_deref(), Some("socks5://10.0.0.8:1080"));
+    }
+
+    #[tokio::test]
     async fn rotation_spreads_credentials_across_available_proxies() {
         let creds: Vec<KiroCredentials> = (0..4)
             .map(|_| KiroCredentials {
@@ -5774,7 +5895,7 @@ mod tests {
         for port in [3, 4] {
             service
                 .proxy_pool
-                .add(format!("socks5://10.0.0.{port}:1080"), None)
+                .add(format!("socks5://10.0.0.{port}:1080"), None, None)
                 .unwrap();
         }
         service.detect_credential_proxies();
@@ -5803,7 +5924,7 @@ mod tests {
         let service = proxy_rotation_service(vec![cred], None, true, false);
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
         service.detect_credential_proxies();
         mark_proxy_unhealthy(&service, "socks5://10.0.0.2:1080");
@@ -5828,7 +5949,7 @@ mod tests {
         let service = proxy_rotation_service(vec![cred], None, true, false);
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
         service.detect_credential_proxies();
         mark_proxy_unhealthy(&service, "socks5://10.0.0.2:1080");
@@ -5894,7 +6015,7 @@ mod tests {
         // 池内重新出现可用代理后，自动回退直连的凭据改回代理
         service
             .proxy_pool
-            .add("socks5://10.0.0.9:1080".to_string(), None)
+            .add("socks5://10.0.0.9:1080".to_string(), None, None)
             .unwrap();
         let result = service.rotate_unavailable_credential_proxies();
 
@@ -5914,7 +6035,7 @@ mod tests {
         let service = proxy_rotation_service(vec![cred], None, true, true);
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
 
         let result = service.rotate_unavailable_credential_proxies();
@@ -5933,7 +6054,7 @@ mod tests {
         let service = proxy_rotation_service(vec![cred], None, true, true);
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
 
         let result = service.rotate_unavailable_credential_proxies();
@@ -5955,7 +6076,7 @@ mod tests {
         let service = proxy_rotation_service(vec![cred], None, false, true);
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
         service.detect_credential_proxies();
         mark_proxy_unhealthy(&service, "socks5://10.0.0.2:1080");
@@ -5981,7 +6102,7 @@ mod tests {
         );
         service
             .proxy_pool
-            .add("socks5://10.0.0.3:1080".to_string(), None)
+            .add("socks5://10.0.0.3:1080".to_string(), None, None)
             .unwrap();
         service.detect_credential_proxies();
         mark_proxy_unhealthy(&service, "http://10.0.0.1:8080");
@@ -6028,7 +6149,7 @@ mod tests {
 
         service
             .proxy_pool
-            .add("socks5://10.0.0.7:1080".to_string(), None)
+            .add("socks5://10.0.0.7:1080".to_string(), None, None)
             .unwrap();
         let result = service.rotate_unavailable_credential_proxies();
         assert_eq!(result.restored_to_proxy, 0);

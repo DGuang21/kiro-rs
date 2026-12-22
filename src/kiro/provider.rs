@@ -537,6 +537,7 @@ impl KiroProvider {
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                body_len: request_body.len(),
                 invocation_id: &invocation_id,
                 attempt: credential_attempt,
                 max_attempts: max_retries_per_credential,
@@ -1113,12 +1114,13 @@ impl KiroProvider {
             };
             let endpoint_name = endpoint.name();
 
-            let rctx = RequestContext {
+            let mut rctx = RequestContext {
                 credentials: &ctx.credentials,
                 token: &ctx.token,
                 machine_id: &machine_id,
                 config,
                 api_domain: self.token_manager.api_domain(),
+                body_len: 0,
                 invocation_id: &invocation_id,
                 attempt: credential_attempt,
                 max_attempts: max_retries_per_credential,
@@ -1126,6 +1128,7 @@ impl KiroProvider {
 
             let url = endpoint.api_url(&rctx);
             let body = endpoint.transform_api_body(&effective_body, &rctx);
+            rctx.body_len = body.len();
 
             tracing::debug!("使用端点 [{}] POST {}", endpoint.name(), url);
             tracing::debug!("实际发送请求体: {}", body);

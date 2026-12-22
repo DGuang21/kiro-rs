@@ -291,6 +291,8 @@ export interface ProxyPoolEntry {
   id: number
   url: string
   label?: string
+  /** 专属分组；未设置表示公共池 */
+  group?: string
   enabled: boolean
   credentialCount: number
   health: ProxyHealth
@@ -312,11 +314,15 @@ export interface ProxyPoolResponse {
 export interface AddProxyRequest {
   url: string
   label?: string
+  /** 专属分组；不传表示公共池 */
+  group?: string
 }
 
 // 批量添加代理请求
 export interface BatchAddProxyRequest {
   urls: string[]
+  /** 本批次统一归属的专属分组；不传表示公共池 */
+  group?: string
 }
 
 // 分配代理给凭据请求

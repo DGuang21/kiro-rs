@@ -112,6 +112,8 @@ pub struct RequestContext<'a> {
     pub config: &'a Config,
     /// 对话 / MCP 上游域名（运行时值，Admin 可热修改，不读 `config.api_domain`）
     pub api_domain: ApiDomain,
+    /// 最终上行 Body 的字节数，用于按官方顺序写入 content-length。
+    pub body_len: usize,
     /// 当前凭据在本次客户端请求内的稳定调用 ID。
     pub invocation_id: &'a str,
     /// 当前凭据已经实际发起的请求序号，从 1 开始。
@@ -365,6 +367,7 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                body_len: 0,
                 invocation_id: "test-invocation",
                 attempt: 1,
                 max_attempts: 3,
@@ -437,6 +440,7 @@ mod tests {
                     machine_id: "test-machine",
                     config: &config,
                     api_domain: domain,
+                    body_len: 0,
                     invocation_id: "test-invocation",
                     attempt: 1,
                     max_attempts: 3,
@@ -516,6 +520,7 @@ mod tests {
             machine_id: "test-machine",
             config: &config,
             api_domain: config.api_domain,
+            body_len: 0,
             invocation_id: "test-invocation",
             attempt: 1,
             max_attempts: 3,
@@ -575,6 +580,7 @@ mod tests {
                 machine_id: "test-machine",
                 config: &config,
                 api_domain: config.api_domain,
+                body_len: 0,
                 invocation_id: "test-invocation",
                 attempt: 1,
                 max_attempts: 3,

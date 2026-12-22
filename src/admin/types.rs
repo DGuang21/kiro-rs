@@ -953,6 +953,9 @@ pub struct ProxyPoolEntry {
     /// 备注标签（可选）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 专属分组；null 表示公共池
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// 是否启用
     pub enabled: bool,
     /// 使用此代理的凭据数量
@@ -1070,6 +1073,17 @@ pub struct AddProxyRequest {
     pub url: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// 专属分组；缺省表示公共池
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// 修改代理分组请求
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProxyGroupRequest {
+    /// null 表示移入公共池
+    pub group: Option<String>,
 }
 
 /// 批量导入代理请求
@@ -1078,6 +1092,9 @@ pub struct AddProxyRequest {
 pub struct BatchAddProxyRequest {
     /// 代理 URL 列表（每行一个）
     pub urls: Vec<String>,
+    /// 本批次统一归属的专属分组；缺省表示公共池
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 /// 分配代理给凭据请求

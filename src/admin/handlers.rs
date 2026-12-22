@@ -486,7 +486,7 @@ pub async fn add_proxy(
     State(state): State<AdminState>,
     Json(payload): Json<AddProxyRequest>,
 ) -> impl IntoResponse {
-    match state.service.add_proxy(payload.url, payload.label) {
+    match state.service.add_proxy(payload.url, payload.label, payload.group) {
         Ok(entry) => Json(entry).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
@@ -550,6 +550,19 @@ pub async fn assign_proxy_to_credential(
 ) -> impl IntoResponse {
     match state.service.assign_proxy_to_credential(id, payload) {
         Ok(_) => Json(SuccessResponse::new(format!("凭据 #{} 代理已更新", id))).into_response(),
+        Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
+    }
+}
+
+/// PUT /api/admin/proxy-pool/:id/group
+/// 修改代理的专属分组；null 表示移入公共池
+pub async fn set_proxy_group(
+    State(state): State<AdminState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<super::types::UpdateProxyGroupRequest>,
+) -> impl IntoResponse {
+    match state.service.set_proxy_group(id, payload) {
+        Ok(_) => Json(SuccessResponse::new(format!("代理 #{} 分组已更新", id))).into_response(),
         Err(e) => (e.status_code(), Json(e.into_response())).into_response(),
     }
 }

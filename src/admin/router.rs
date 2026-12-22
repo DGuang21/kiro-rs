@@ -33,7 +33,7 @@ use super::{
         set_credential_overage, set_credential_priority, set_custom_headers, set_custom_models,
         set_global_proxy, set_load_balancing_mode, set_log_governance_config,
         set_model_api_retry_config, set_native_reasoning_history, set_proxy_enabled,
-        set_proxy_failover_config, set_quota_reset_recovery_config, set_retry_config,
+        set_proxy_failover_config, set_proxy_group, set_quota_reset_recovery_config, set_retry_config,
         set_self_heal_config, set_session_affinity_config, set_tool_compatibility_mode,
         set_update_config, start_idc_login, start_idc_relogin, start_social_login,
         start_social_relogin, stats_by_credential, stats_by_key, stats_by_model,
@@ -131,6 +131,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         )
         .route("/proxy-pool/{id}", delete(delete_proxy))
         .route("/proxy-pool/{id}/enabled", post(set_proxy_enabled))
+        .route("/proxy-pool/{id}/group", put(set_proxy_group))
         .route("/proxy-pool/{id}/check", post(check_proxy))
         .route(
             "/config/load-balancing",

@@ -546,29 +546,33 @@ fn cli_management_request(
     } else {
         "0.1.19636"
     };
+    let body = body.to_string();
     let mut request = client
         .post(url)
         .header("content-type", "application/x-amz-json-1.0")
         .header("x-amz-target", target)
-        .header("x-amzn-codewhisperer-optout", "false")
-        .header(
-            "x-amz-user-agent",
-            crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, api, api_version),
-        )
+        .header("content-length", body.len())
         .header(
             "user-agent",
             crate::kiro::endpoint::cli::cli_user_agent(config, api, api_version),
         )
-        .header("host", host)
-        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=3")
-        .header("Authorization", format!("Bearer {}", token))
-        .body(body.to_string());
+        .header(
+            "x-amz-user-agent",
+            crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, api, api_version),
+        )
+        .header("x-amzn-codewhisperer-optout", "false");
 
     if let Some(token_type) = credentials.token_type_header() {
         request = request.header("tokentype", token_type);
     }
     request
+        .header("Authorization", format!("Bearer {}", token))
+        .header("amz-sdk-request", "attempt=1; max=3")
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("accept", "*/*")
+        .header("accept-encoding", "gzip")
+        .header("host", host)
+        .body(body)
 }
 
 /// 用量类接口的 403 回退候选：每个区域端点先带真实 profileArn 试，再退回不带。
@@ -1275,6 +1279,8 @@ struct StatsEntry {
 pub struct CredentialProxySnapshot {
     /// 凭据唯一 ID
     pub id: u64,
+    /// 凭据所属分组，供同组代理分配使用
+    pub groups: Vec<String>,
     /// 实际在用的代理 URL；`None` 表示当前直连
     pub in_use_proxy_url: Option<String>,
     pub in_use_proxy: Option<ProxyConfig>,
@@ -6097,6 +6103,7 @@ impl MultiTokenManager {
             .iter()
             .map(|entry| CredentialProxySnapshot {
                 id: entry.id,
+                groups: entry.credentials.groups.clone(),
                 in_use_proxy_url: entry
                     .credentials
                     .effective_proxy(global_proxy.as_ref())

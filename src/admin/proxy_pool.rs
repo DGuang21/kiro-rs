@@ -50,6 +50,9 @@ pub struct ProxyEntry {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// 专属分组；None 表示公共池，可分配给任意凭据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// 健康状态（健康检查结果）
@@ -192,7 +195,7 @@ impl ProxyPoolManager {
         self.entries.lock().clone()
     }
 
-    pub fn add(&self, url: String, label: Option<String>) -> anyhow::Result<ProxyEntry> {
+    pub fn add(&self, url: String, label: Option<String>, group: Option<String>) -> anyhow::Result<ProxyEntry> {
         let url = url.trim().to_string();
         if url.is_empty() {
             anyhow::bail!("代理 URL 不能为空");
@@ -210,6 +213,7 @@ impl ProxyPoolManager {
             id,
             url,
             label,
+            group,
             enabled: true,
             health: ProxyHealth::Unknown,
             latency_ms: None,
@@ -227,7 +231,7 @@ impl ProxyPoolManager {
     }
 
     /// 批量添加：在单次加锁内完成所有插入，最后统一持久化一次
-    pub fn batch_add(&self, urls: Vec<String>) -> (Vec<ProxyEntry>, Vec<String>) {
+    pub fn batch_add(&self, urls: Vec<String>, group: Option<String>) -> (Vec<ProxyEntry>, Vec<String>) {
         let mut added = vec![];
         let mut errors = vec![];
 
@@ -250,6 +254,7 @@ impl ProxyPoolManager {
                 id,
                 url,
                 label: None,
+                group: group.clone(),
                 enabled: true,
                 health: ProxyHealth::Unknown,
                 latency_ms: None,
@@ -305,6 +310,23 @@ impl ProxyPoolManager {
         Ok(())
     }
 
+    /// 设置代理的专属分组；None 表示移入公共池。
+    pub fn set_group(&self, id: u64, group: Option<String>) -> anyhow::Result<()> {
+        let group = group.map(|value| value.trim().to_string());
+        if group.as_deref().is_some_and(str::is_empty) {
+            anyhow::bail!("代理分组不能为空；公共池请传 null");
+        }
+        let mut entries = self.entries.lock();
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| anyhow::anyhow!("代理不存在: {}", id))?;
+        entry.group = group;
+        drop(entries);
+        self.persist()?;
+        Ok(())
+    }
+
     /// 获取代理 URL，区分"不存在"和"已禁用"两种情况
     pub fn get_url(&self, id: u64) -> GetUrlResult {
         match self.entries.lock().iter().find(|e| e.id == id) {
@@ -317,14 +339,35 @@ impl ProxyPoolManager {
         }
     }
 
+    fn is_assignable(entry: &ProxyEntry) -> bool {
+        entry.enabled
+            && entry.health != ProxyHealth::Unhealthy
+            && (!entry.auto_detected
+                || (entry.health == ProxyHealth::Healthy
+                    && entry.runtime_proxy.as_ref().is_some_and(|proxy| {
+                        proxy.username.is_none()
+                            && proxy.password.is_none()
+                            && proxy_address(&proxy.url) == proxy.url
+                    })))
+    }
+
     /// 获取所有「可用于分配」的代理 URL：已启用且非 Unhealthy
     pub fn assignable_urls(&self) -> Vec<String> {
         self.entries
             .lock()
             .iter()
-            .filter(|e| e.enabled && e.health != ProxyHealth::Unhealthy
-                && (!e.auto_detected || (e.health == ProxyHealth::Healthy && e.runtime_proxy.as_ref().is_some_and(|proxy| proxy.username.is_none() && proxy.password.is_none() && proxy_address(&proxy.url) == proxy.url))))
+            .filter(|entry| Self::is_assignable(entry))
             .map(|e| e.url.clone())
+            .collect()
+    }
+
+    /// 获取指定分组的可用代理；None 表示公共池。
+    pub fn assignable_urls_for_group(&self, group: Option<&str>) -> Vec<String> {
+        self.entries
+            .lock()
+            .iter()
+            .filter(|entry| Self::is_assignable(entry) && entry.group.as_deref() == group)
+            .map(|entry| entry.url.clone())
             .collect()
     }
 
@@ -393,6 +436,7 @@ impl ProxyPoolManager {
                     id,
                     url: address,
                     label: None,
+                    group: None,
                     enabled: true,
                     health: ProxyHealth::Unknown,
                     latency_ms: None,
@@ -650,6 +694,7 @@ mod tests {
             id: 1,
             url: url.to_string(),
             label: None,
+            group: None,
             enabled: true,
             health: ProxyHealth::Unknown,
             latency_ms: None,
@@ -745,7 +790,7 @@ mod tests {
     #[test]
     fn register_detected_adds_only_untracked_valid_urls() {
         let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
-        let existing = mgr.add("socks5://127.0.0.1:1080".to_string(), None).unwrap();
+        let existing = mgr.add("socks5://127.0.0.1:1080".to_string(), None, None).unwrap();
 
         let added = mgr.register_detected(&[
             ProxyConfig::new("socks5://127.0.0.1:1080"),
@@ -768,7 +813,7 @@ mod tests {
     #[test]
     fn availability_distinguishes_untracked_from_unavailable() {
         let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
-        let entry = mgr.add("socks5://127.0.0.1:1080".to_string(), None).unwrap();
+        let entry = mgr.add("socks5://127.0.0.1:1080".to_string(), None, None).unwrap();
 
         assert_eq!(
             mgr.availability("socks5://127.0.0.1:1080"),
@@ -789,7 +834,7 @@ mod tests {
     #[test]
     fn set_enabled_true_clears_auto_disable_state() {
         let mgr = ProxyPoolManager::new(None, TlsBackend::Rustls);
-        let entry = mgr.add("socks5://127.0.0.1:1080".to_string(), None).unwrap();
+        let entry = mgr.add("socks5://127.0.0.1:1080".to_string(), None, None).unwrap();
         // 模拟自动禁用状态
         {
             let mut entries = mgr.entries.lock();

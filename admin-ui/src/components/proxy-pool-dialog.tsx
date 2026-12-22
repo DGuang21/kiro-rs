@@ -33,6 +33,7 @@ import {
   batchAddProxies,
   deleteProxy,
   setProxyEnabled,
+  setProxyGroup,
   getGlobalProxy,
   setGlobalProxy,
   checkProxy,
@@ -42,6 +43,7 @@ import {
   setProxyFailoverConfig,
   rotateCredentialProxies,
 } from '@/api/credentials'
+import { listGroups } from '@/api/groups'
 import { extractErrorMessage, maskProxyUrl } from '@/lib/utils'
 import type {
   ProxyPoolEntry,
@@ -71,6 +73,8 @@ interface ProxyPoolDialogProps {
 export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = false }: ProxyPoolDialogProps) {
   const [newUrl, setNewUrl] = useState('')
   const [newLabel, setNewLabel] = useState('')
+  const [newGroup, setNewGroup] = useState('')
+  const [batchGroup, setBatchGroup] = useState('')
   const [batchText, setBatchText] = useState('')
   const [showBatch, setShowBatch] = useState(false)
   const [batchErrors, setBatchErrors] = useState<string[]>([])
@@ -79,6 +83,12 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
   const { data, isLoading } = useQuery({
     queryKey: ['proxy-pool'],
     queryFn: getProxyPool,
+    enabled: open,
+  })
+
+  const { data: groupsData } = useQuery({
+    queryKey: ['groups', 'proxy-pool'],
+    queryFn: () => listGroups(),
     enabled: open,
   })
 
@@ -129,11 +139,16 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
   const currentGlobalProxy = globalProxyData?.proxyUrl ?? null
 
   const addMutation = useMutation({
-    mutationFn: () => addProxy({ url: newUrl.trim(), label: newLabel.trim() || undefined }),
+    mutationFn: () => addProxy({
+      url: newUrl.trim(),
+      label: newLabel.trim() || undefined,
+      group: newGroup || undefined,
+    }),
     onSuccess: (entry) => {
       toast.success(`代理已添加：${entry.url}`)
       setNewUrl('')
       setNewLabel('')
+      setNewGroup('')
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
     },
     onError: (err) => toast.error(`添加失败: ${extractErrorMessage(err)}`),
@@ -143,6 +158,7 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
     mutationFn: () =>
       batchAddProxies({
         urls: batchText.split('\n').map((l) => l.trim()).filter(Boolean),
+        group: batchGroup || undefined,
       }),
     onSuccess: (res) => {
       if (res.errors === 0) {
@@ -152,9 +168,18 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
       }
       setBatchErrors(res.errorMessages)
       setBatchText('')
+      setBatchGroup('')
       queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
     },
     onError: (err) => toast.error(`批量导入失败: ${extractErrorMessage(err)}`),
+  })
+
+  const groupMutation = useMutation({
+    mutationFn: ({ id, group }: { id: number; group: string | null }) => setProxyGroup(id, group),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['proxy-pool'] })
+    },
+    onError: (err) => toast.error(`分组更新失败: ${extractErrorMessage(err)}`),
   })
 
   const deleteMutation = useMutation({
@@ -277,6 +302,17 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
                 onChange={(e) => setNewLabel(e.target.value)}
                 className="w-32"
               />
+              <select
+                aria-label="代理分组"
+                className="w-32 rounded-md border border-input bg-background px-2 text-sm"
+                value={newGroup}
+                onChange={(e) => setNewGroup(e.target.value)}
+              >
+                <option value="">公共池</option>
+                {groupsData?.groups.map((group) => (
+                  <option key={group.name} value={group.name}>{group.name}</option>
+                ))}
+              </select>
               <Button type="submit" size="sm" disabled={addMutation.isPending || !newUrl.trim()}>
                 <Plus className="h-4 w-4 mr-1" />
                 添加
@@ -305,7 +341,18 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
                 onChange={(e) => setBatchText(e.target.value)}
                 className="flex min-h-[120px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm font-mono placeholder:text-muted-foreground focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/30"
               />
-              <div className="flex gap-2">
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="批量代理分组"
+                  className="w-36 rounded-md border border-input bg-background px-2 py-1 text-sm"
+                  value={batchGroup}
+                  onChange={(e) => setBatchGroup(e.target.value)}
+                >
+                  <option value="">公共池</option>
+                  {groupsData?.groups.map((group) => (
+                    <option key={group.name} value={group.name}>{group.name}</option>
+                  ))}
+                </select>
                 <Button
                   size="sm"
                   onClick={() => batchMutation.mutate()}
@@ -510,6 +557,23 @@ export function ProxyPoolDialog({ open, onOpenChange, onSelectProxy, embedded = 
                     </div>
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
+                    <select
+                      aria-label={`代理 ${proxy.id} 分组`}
+                      className="w-28 rounded-md border border-input bg-background px-1 py-1 text-xs"
+                      value={proxy.group ?? ''}
+                      disabled={groupMutation.isPending}
+                      onChange={(e) =>
+                        groupMutation.mutate({
+                          id: proxy.id,
+                          group: e.target.value || null,
+                        })
+                      }
+                    >
+                      <option value="">公共池</option>
+                      {groupsData?.groups.map((group) => (
+                        <option key={group.name} value={group.name}>{group.name}</option>
+                      ))}
+                    </select>
                     <Button
                       size="sm"
                       variant="outline"
