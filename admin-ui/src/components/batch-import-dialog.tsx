@@ -105,14 +105,23 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
   }
 
   const handleBatchImport = async (verify: boolean) => {
-    // 先单独解析 JSON，给出精准的错误提示
+    // 除 JSON 对象外，也接受每行一个 ksk_ Key，以及 JSON 字符串/字符串数组。
     let credentials: CredentialInput[]
     try {
       const parsed = JSON.parse(jsonInput)
-      credentials = Array.isArray(parsed) ? parsed : [parsed]
+      const items = Array.isArray(parsed) ? parsed : [parsed]
+      credentials = items.map(item => typeof item === 'string'
+        ? { authMethod: 'api_key', kiroApiKey: item.trim() }
+        : item
+      )
     } catch (error) {
-      toast.error('JSON 格式错误: ' + extractErrorMessage(error))
-      return
+      const apiKeys = jsonInput.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+      if (apiKeys.length > 0 && apiKeys.every(key => key.startsWith('ksk_'))) {
+        credentials = apiKeys.map(kiroApiKey => ({ authMethod: 'api_key', kiroApiKey }))
+      } else {
+        toast.error('JSON 格式错误（API Key 也可以每行填写一个）: ' + extractErrorMessage(error))
+        return
+      }
     }
 
     if (credentials.length === 0) {
@@ -437,10 +446,10 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
         <div className="flex-1 overflow-y-auto space-y-4 py-4">
           <div className="space-y-2">
             <label className="text-sm font-medium">
-              JSON 格式凭据
+              JSON 凭据或 API Key
             </label>
             <textarea
-              placeholder={'粘贴 JSON 格式的凭据（支持单个对象或数组）\n\nOAuth: [{"refreshToken":"...","clientId":"...","clientSecret":"..."}]\nAPI Key: [{"kiroApiKey":"ksk_xxx"}]\n企业 SSO: [{"authMethod":"external_idp","refreshToken":"...","clientId":"...","tokenEndpoint":"https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token","scopes":"...","region":"eu-central-1"}]\n\n支持 region 字段自动映射为 authRegion'}
+              placeholder={'粘贴 JSON 凭据，或直接每行填写一个 API Key\n\nOAuth: [{"refreshToken":"...","clientId":"...","clientSecret":"..."}]\nAPI Key 对象: [{"kiroApiKey":"ksk_xxx"}]\nAPI Key 纯文本:\nksk_xxx\n\n企业 SSO: [{"authMethod":"external_idp","refreshToken":"...","clientId":"...","tokenEndpoint":"https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token","scopes":"...","region":"eu-central-1"}]\n\n支持 region 字段自动映射为 authRegion'}
               value={jsonInput}
               onChange={(e) => setJsonInput(e.target.value)}
               disabled={importing}

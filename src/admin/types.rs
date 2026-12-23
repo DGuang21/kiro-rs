@@ -433,7 +433,8 @@ pub struct AddCredentialResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchImportRequest {
-    /// 待导入凭据（复用单条添加的富类型）
+    /// 待导入凭据（复用单条添加的富类型，也可直接填写 API Key 字符串）
+    #[serde(deserialize_with = "deserialize_batch_credentials")]
     pub credentials: Vec<AddCredentialRequest>,
     /// 并发度，缺省 8，服务端 clamp 到 [1, 16]
     #[serde(default)]
@@ -442,6 +443,27 @@ pub struct BatchImportRequest {
     /// `false`：仅 add 落库（"直接导入"），不取余额、不回滚。
     #[serde(default = "default_batch_verify")]
     pub verify: bool,
+}
+
+fn deserialize_batch_credentials<'de, D>(
+    deserializer: D,
+) -> Result<Vec<AddCredentialRequest>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|value| {
+            let value = match value {
+                serde_json::Value::String(api_key) => serde_json::json!({
+                    "authMethod": "api_key",
+                    "kiroApiKey": api_key.trim(),
+                }),
+                value => value,
+            };
+            serde_json::from_value(value).map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 fn default_batch_verify() -> bool {
@@ -1901,6 +1923,26 @@ mod query_tests {
         assert_eq!(snake.effective_search(), Some("xyz"));
         assert_eq!(snake.effective_sort_field(), Some("id"));
         assert_eq!(snake.effective_sort_dir(), "desc");
+    }
+
+    #[test]
+    fn batch_import_accepts_api_key_strings_and_credential_objects() {
+        let request: BatchImportRequest = serde_json::from_value(serde_json::json!({
+            "credentials": [
+                "  ksk_plain  ",
+                {"authMethod": "api_key", "kiroApiKey": "ksk_object"},
+                {"refreshToken": "oauth-token"}
+            ],
+            "verify": false
+        }))
+        .unwrap();
+
+        assert_eq!(request.credentials.len(), 3);
+        assert_eq!(request.credentials[0].auth_method, "api_key");
+        assert_eq!(request.credentials[0].kiro_api_key.as_deref(), Some("ksk_plain"));
+        assert_eq!(request.credentials[1].kiro_api_key.as_deref(), Some("ksk_object"));
+        assert_eq!(request.credentials[2].refresh_token.as_deref(), Some("oauth-token"));
+        assert!(!request.verify);
     }
 
     #[test]

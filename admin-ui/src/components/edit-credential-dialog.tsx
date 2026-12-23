@@ -172,7 +172,7 @@ export function EditCredentialDialog({
           ))}
         </nav>
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleSubmit} autoComplete="off">
           <div className="min-h-[280px] space-y-4 py-2">
             {activeTab === 'general' && (
               <>
@@ -306,6 +306,7 @@ export function EditCredentialDialog({
                     <Input
                       id="proxyPassword"
                       type="password"
+                      autoComplete="new-password"
                       placeholder="代理密码（留空不修改）"
                       value={proxyPassword}
                       onChange={(e) => setProxyPassword(e.target.value)}
