@@ -2127,8 +2127,7 @@ impl KiroProvider {
                 match crate::kiro::response_api::convert_request(&upstream_body, &rctx) {
                     Ok(body) => Some((crate::kiro::response_api::request_url(&rctx.runtime_host()), body)),
                     Err(error) => {
-                        tracing::warn!(credential_id = ctx.id, error = %error, "Responses 请求转换失败，回退 GenerateAssistantResponse");
-                        None
+                        return Err(error.context("构造 Responses 请求失败"));
                     }
                 }
             } else {
