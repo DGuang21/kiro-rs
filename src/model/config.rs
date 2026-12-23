@@ -188,7 +188,7 @@ pub struct Config {
     pub admin_api_key: Option<String>,
 
     /// 后台余额刷新完成后的等待秒数；0 表示不启动后台刷新。
-    /// 优先级：配置文件 > KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS > 300。
+    /// 优先级：配置文件 > KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS > 0（关闭）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub balance_refresh_interval_secs: Option<u64>,
 
@@ -751,7 +751,7 @@ impl Config {
                 Ok(value) => value.trim().parse::<u64>().context(
                     "KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS 必须是非负整数（秒，0 表示关闭）",
                 )?,
-                Err(std::env::VarError::NotPresent) => 300,
+                Err(std::env::VarError::NotPresent) => 0,
                 Err(std::env::VarError::NotUnicode(_)) => {
                     anyhow::bail!(
                         "KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS 必须是有效的 Unicode 字符串"
@@ -795,10 +795,18 @@ impl Config {
             None | Some(crate::kiro::endpoint::ide::IDE_ENDPOINT_NAME) => true,
             _ => false,
         };
+        let migrate_legacy_balance_refresh = raw
+            .get("balanceRefreshIntervalSecs")
+            .and_then(serde_json::Value::as_u64)
+            == Some(300);
         let mut config: Config = serde_json::from_value(raw)?;
         config.config_path = Some(path.to_path_buf());
         if migrate_legacy_endpoint {
             config.default_endpoint = default_endpoint();
+            config.save()?;
+        }
+        if migrate_legacy_balance_refresh {
+            config.balance_refresh_interval_secs = Some(0);
             config.save()?;
         }
 
@@ -889,10 +897,25 @@ mod tests {
             let interval = config
                 .resolve_balance_refresh_interval(Err(std::env::VarError::NotPresent))
                 .unwrap();
-            assert_eq!(interval.as_secs(), 300);
+            assert_eq!(interval.as_secs(), 0);
             let serialized = serde_json::to_value(&config).unwrap();
             assert!(serialized.get("balanceRefreshIntervalSecs").is_none());
         }
+    }
+
+    #[test]
+    fn legacy_balance_refresh_interval_is_disabled_and_persisted() {
+        let path = std::env::temp_dir().join(format!(
+            "kiro-rs-balance-migration-{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, r#"{"balanceRefreshIntervalSecs":300}"#).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.balance_refresh_interval_secs, Some(0));
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(persisted["balanceRefreshIntervalSecs"], 0);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

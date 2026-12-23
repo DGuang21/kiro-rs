@@ -30,7 +30,7 @@ pub enum PollResult {
 /// AWS Builder ID / IAM Identity Center 的默认 Start URL
 pub const BUILDER_ID_START_URL: &str = "https://view.awsapps.com/start";
 
-/// Kiro IDE 使用的 OIDC 作用域
+/// Kiro CLI 使用的 OIDC 作用域
 const KIRO_SCOPES: &[&str] = &[
     "codewhisperer:completions",
     "codewhisperer:analysis",
@@ -59,7 +59,7 @@ pub async fn register_client(
     let client = build_client(proxy, 30, config.tls_backend)?;
 
     let body = RegisterClientRequest {
-        client_name: "kiro-rs".to_string(),
+        client_name: "Kiro CLI".to_string(),
         client_type: "public".to_string(),
         scopes: KIRO_SCOPES.iter().map(|s| s.to_string()).collect(),
         grant_types: vec![

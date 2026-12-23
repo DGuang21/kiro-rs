@@ -366,7 +366,7 @@ Admin API 鉴权同样支持：
 | `port` | `8080` | 监听端口。自动生成配置时为 `8990` |
 | `apiKey` | 无 | 配置的 `id=0` 系统 Key；可使用任意非空自定义值，不限制前缀。`/v1` 和 `/cc/v1` 也可使用 Admin 面板创建的客户端 Key |
 | `adminApiKey` | 无 | 设置后启用 `/admin` 和 `/api/admin` |
-| `balanceRefreshIntervalSecs` | `300` | 每轮后台余额刷新完成后的等待秒数；`0` 完全关闭后台余额刷新，仍支持面板/API 按需查询 |
+| `balanceRefreshIntervalSecs` | `0` | 每轮后台余额刷新完成后的等待秒数；默认关闭，仍支持面板/API 按需查询 |
 | `region` | `us-east-1` | 全局默认 Region |
 | `authRegion` | 无 | token 刷新用 Region，未配置时回退 `region` |
 | `apiRegion` | 无 | Kiro API 请求用 Region，未配置时回退 `region` |
@@ -410,7 +410,7 @@ Admin API 鉴权同样支持：
 
 ### 后台余额刷新
 
-启用 Admin API 后，默认在启动约 3 秒后执行首次余额刷新，随后每轮刷新完成后等待 300 秒再开始下一轮。可在 `config.json` 设置 `"balanceRefreshIntervalSecs": 1800`（30 分钟）或 `3600`（1 小时）；设为 `0` 时不创建后台任务，也不执行首次刷新。
+余额后台刷新默认关闭，不在启动时或周期性查询全部账号。旧配置中的 `"balanceRefreshIntervalSecs": 300` 会在加载时迁移为 `0` 并写回。需要时可在 `config.json` 设置 `"balanceRefreshIntervalSecs": 1800`（30 分钟）或 `3600`（1 小时）；设为 `0` 时不创建后台任务，也不执行首次刷新，面板/API 仍可按需查询。
 
 也支持环境变量 `KIRO_RS_BALANCE_REFRESH_INTERVAL_SECS`：
 

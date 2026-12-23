@@ -50,6 +50,7 @@ enum Mode {
     ReviewRepetition,
     ReviewEndTurn,
     Normal(Duration),
+    GatedNormal,
     Interrupted,
     Overloaded,
     Large,
@@ -774,6 +775,7 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             let metadata = frame("metadataEvent", json!({"tokenUsage": {"uncachedInputTokens": 13, "outputTokens": 17, "cacheReadInputTokens": 3, "cacheWriteInputTokens": 2}}));
             let chunks = stream::unfold(0, move |step| {
                 let first = first.clone(); let metadata = metadata.clone();
+                let release_arguments = release_arguments.clone();
                 async move {
                     match step {
                         0 => { tokio::time::sleep(Duration::from_millis(20)).await; Some((Ok::<_, std::io::Error>(if matches!(mode, Mode::MetadataFirst) { metadata } else { first }), 1)) }
@@ -782,7 +784,14 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
                         6 if matches!(mode, Mode::Active) => None,
                         1 if matches!(mode, Mode::Interrupted) => { tokio::time::sleep(Duration::from_millis(50)).await; Some((Err(std::io::Error::other("fixture disconnected")), 2)) }
                         1 if matches!(mode, Mode::Stalled) => futures::future::pending().await,
-                        1 => { if let Mode::Normal(gap) = mode { tokio::time::sleep(gap).await; } Some((Ok(metadata), 2)) }
+                        1 => {
+                            if matches!(mode, Mode::GatedNormal) {
+                                release_arguments.notified().await;
+                            } else if let Mode::Normal(gap) = mode {
+                                tokio::time::sleep(gap).await;
+                            }
+                            Some((Ok(metadata), 2))
+                        }
                         _ => None,
                     }
                 }
@@ -1097,15 +1106,16 @@ async fn gateway_cc_emits_content_before_upstream_finishes() {
 
 #[tokio::test]
 async fn gateway_chat_emits_content_before_upstream_finishes() {
-    let f = fixture(Mode::Normal(Duration::from_millis(400))).await;
-    let started = Instant::now();
+    let f = fixture(Mode::GatedNormal).await;
     let response = request(f.state.clone(), "chat", true).await;
     let mut body = response.into_body().into_data_stream();
-    first_content(&mut body).await;
-    assert!(
-        started.elapsed() < Duration::from_millis(250),
-        "Chat buffered content until EOF"
-    );
+    tokio::time::timeout(Duration::from_secs(2), first_content(&mut body))
+        .await
+        .expect("Chat buffered content until the gated upstream response was released");
+    f.release_tool_arguments.notify_one();
+    while let Some(chunk) = body.next().await {
+        chunk.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1130,7 +1140,13 @@ async fn gateway_reuses_upstream_connection() {
         to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     }
     assert_eq!(f.close_headers.load(Ordering::Relaxed), 0);
-    assert_eq!(f.connections.lock().len(), 1);
+    assert_eq!(
+        f.connections.lock().len(),
+        1,
+        "calls={}, bodies={:?}",
+        f.calls.load(Ordering::Relaxed),
+        f.bodies.lock()
+    );
 }
 
 #[tokio::test]
@@ -2164,7 +2180,10 @@ async fn structured_output_stream_first_token_trace_is_emit_time() {
         first_token.insert(name, records[0].first_token_ms.unwrap());
     }
     assert!(first_token["structured"] >= 300, "{first_token:?}");
-    assert!(first_token["plain"] < 300, "{first_token:?}");
+    assert!(
+        first_token["structured"].saturating_sub(first_token["plain"]) >= 200,
+        "结构化输出应只在流末发出内容；普通请求应在上游内容到达时发出: {first_token:?}"
+    );
 }
 
 #[tokio::test]

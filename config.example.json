@@ -17,7 +17,7 @@
   "apiDomain": "amazonaws",
   "updateAutoApply": false,
   "updateAutoApplyTime": "03:00",
-  "balanceRefreshIntervalSecs": 300,
+  "balanceRefreshIntervalSecs": 0,
   "modelCacheTtlSecs": 3600,
   "modelApi429RetryEnabled": true,
   "loadBalancingMode": "priority",

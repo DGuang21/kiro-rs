@@ -25,6 +25,9 @@ pub struct ConversationState {
     pub current_message: CurrentMessage,
     /// 会话 ID
     pub conversation_id: String,
+    /// 主会话 ID；子代理或分层会话可选携带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_conversation_id: Option<String>,
     /// 历史消息列表
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<Message>,
@@ -39,6 +42,7 @@ impl ConversationState {
             chat_trigger_type: None,
             current_message: CurrentMessage::default(),
             conversation_id: conversation_id.into(),
+            root_conversation_id: None,
             history: Vec::new(),
         }
     }
@@ -64,6 +68,11 @@ impl ConversationState {
     /// 设置当前消息
     pub fn with_current_message(mut self, message: CurrentMessage) -> Self {
         self.current_message = message;
+        self
+    }
+
+    pub fn with_root_conversation_id(mut self, id: impl Into<String>) -> Self {
+        self.root_conversation_id = Some(id.into());
         self
     }
 

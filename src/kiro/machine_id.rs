@@ -59,10 +59,20 @@ pub fn generate_from_credentials(credentials: &KiroCredentials, config: &Config)
         }
     }
 
-    // 如果配置了全局 machineId，作为默认值
-    if let Some(ref machine_id) = config.machine_id {
-        if let Some(normalized) = normalize_machine_id(machine_id) {
-            return normalized;
+    // 全局 machineId 只作为派生盐，避免所有账号共享同一设备标识。
+    if let Some(ref machine_id) = config.machine_id
+        && let Some(normalized) = normalize_machine_id(machine_id)
+    {
+        if let Some(id) = credentials.id {
+            return sha256_hex(&format!("KiroGlobal/{normalized}/{id}"));
+        }
+        let material = if credentials.is_api_key_credential() {
+            credentials.kiro_api_key.as_deref()
+        } else {
+            credentials.refresh_token.as_deref()
+        };
+        if let Some(material) = material.filter(|value| !value.is_empty()) {
+            return sha256_hex(&format!("KiroGlobal/{normalized}/{material}"));
         }
     }
 
@@ -132,12 +142,49 @@ mod tests {
 
     #[test]
     fn test_generate_with_custom_machine_id() {
-        let credentials = KiroCredentials::default();
+        let credentials = KiroCredentials {
+            id: Some(1),
+            ..KiroCredentials::default()
+        };
         let mut config = Config::default();
         config.machine_id = Some("a".repeat(64));
 
         let result = generate_from_credentials(&credentials, &config);
-        assert_eq!(result, "a".repeat(64));
+        assert_eq!(
+            result,
+            sha256_hex(&format!(
+                "KiroGlobal/{}/{}",
+                "a".repeat(64),
+                credentials.id.unwrap()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_global_machine_id_is_unique_per_account_and_stable_across_rotation() {
+        let mut config = Config::default();
+        config.machine_id = Some("a".repeat(64));
+        let first = KiroCredentials {
+            id: Some(1001),
+            refresh_token: Some("old".into()),
+            ..KiroCredentials::default()
+        };
+        let rotated = KiroCredentials {
+            refresh_token: Some("new".into()),
+            ..first.clone()
+        };
+        let second = KiroCredentials {
+            id: Some(1002),
+            ..KiroCredentials::default()
+        };
+        assert_eq!(
+            generate_from_credentials(&first, &config),
+            generate_from_credentials(&rotated, &config)
+        );
+        assert_ne!(
+            generate_from_credentials(&first, &config),
+            generate_from_credentials(&second, &config)
+        );
     }
 
     #[test]

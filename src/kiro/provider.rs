@@ -55,44 +55,55 @@ const CLIENT_CACHE_CAP: usize = 64;
 /// - 受保护 key 始终跟随当前全局代理，旧全局代理切换后释放缓存引用
 /// - 超出容量时按插入顺序淘汰最旧的「非受保护」条目
 struct ClientCache {
-    map: HashMap<Option<ProxyConfig>, Client>,
+    map: HashMap<(u64, Option<ProxyConfig>), Client>,
     /// 插入顺序（仅记录可淘汰的非受保护 key）
-    order: std::collections::VecDeque<Option<ProxyConfig>>,
-    /// 受保护、不参与淘汰的 key（全局代理）
-    protected: Option<ProxyConfig>,
+    order: std::collections::VecDeque<(u64, Option<ProxyConfig>)>,
+    /// 受保护、不参与淘汰的 key（全局代理的初始 Client）
+    protected: (u64, Option<ProxyConfig>),
     cap: usize,
 }
 
 impl ClientCache {
     fn new(protected: Option<ProxyConfig>, initial: Client, cap: usize) -> Self {
         let mut map = HashMap::new();
-        map.insert(protected.clone(), initial);
+        map.insert((0, protected.clone()), initial);
         Self {
             map,
             order: std::collections::VecDeque::new(),
-            protected,
+            protected: (0, protected),
             cap,
         }
     }
 
-    fn get(&self, key: &Option<ProxyConfig>) -> Option<Client> {
-        self.map.get(key).cloned()
+    fn get(&self, credential_id: u64, key: &Option<ProxyConfig>) -> Option<Client> {
+        self.map.get(&(credential_id, key.clone())).cloned()
     }
 
     /// 切换全局代理时释放旧连接池；在途请求持有的 Client 克隆仍可完成响应。
     fn set_global_proxy(&mut self, proxy: Option<ProxyConfig>) {
-        if self.protected != proxy {
+        if self.protected.1 != proxy {
             self.map.remove(&self.protected);
-            // 新全局代理可能原本是凭据专属代理，升级为常驻条目后不再参与淘汰。
-            self.order.retain(|key| key != &proxy);
-            self.protected = proxy;
+            // 新全局代理的初始条目不参与淘汰；各账号仍使用独立 Client。
+            self.order.retain(|key| key != &(0, proxy.clone()));
+            if let Some(existing) = self
+                .map
+                .keys()
+                .find(|(_, existing_proxy)| *existing_proxy == proxy)
+                .cloned()
+                && let Some(client) = self.map.remove(&existing)
+            {
+                self.order.retain(|key| key != &existing);
+                self.map.insert((0, proxy.clone()), client);
+            }
+            self.protected = (0, proxy);
         }
     }
 
     /// 插入新条目，必要时淘汰最旧的非受保护条目
-    fn insert(&mut self, key: Option<ProxyConfig>, client: Client) {
-        if key == self.protected || self.map.contains_key(&key) {
-            self.map.insert(key, client);
+    fn insert(&mut self, credential_id: u64, key: Option<ProxyConfig>, client: Client) {
+        let cache_key = (credential_id, key);
+        if cache_key == self.protected || self.map.contains_key(&cache_key) {
+            self.map.insert(cache_key, client);
             return;
         }
         while self.order.len() >= self.cap {
@@ -102,8 +113,8 @@ impl ClientCache {
                 break;
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, client);
+        self.order.push_back(cache_key.clone());
+        self.map.insert(cache_key, client);
     }
 }
 
@@ -153,7 +164,8 @@ const CONVERSATION_SLOT_COUNT: usize = 5;
 struct UpstreamIdMaps {
     account_markers: HashMap<u64, AccountMarker>,
     session_slots: HashMap<(u64, String), SessionSlot>,
-    message_times: HashMap<(u64, String, usize), String>,
+    server_conversation_ids: HashMap<u64, String>,
+    session_epochs: HashMap<(u64, String), i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -169,6 +181,8 @@ struct SessionSlot {
     model_id: String,
     effort: String,
     last_used: i64,
+    #[serde(default)]
+    server_assigned: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,6 +190,10 @@ struct StoredAccountMarkers {
     accounts: Vec<(u64, AccountMarker)>,
     #[serde(default)]
     session_slots: Vec<((u64, String), SessionSlot)>,
+    #[serde(default)]
+    server_conversation_ids: Vec<(u64, String)>,
+    #[serde(default)]
+    session_epochs: Vec<((u64, String), i64)>,
 }
 
 fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
@@ -194,14 +212,17 @@ fn load_upstream_ids(path: Option<&Path>) -> UpstreamIdMaps {
                 .into_iter()
                 .filter_map(|(key, mut slot)| {
                     let marker = account_markers.get(&key.0)?;
-                    slot.conversation_id = stable_id(&marker.id, &format!("slot:{}", slot.index));
+                    if !slot.server_assigned {
+                        slot.conversation_id = stable_id(&marker.id, &format!("slot:{}", slot.index));
+                    }
                     Some((key, slot))
                 })
                 .collect();
             UpstreamIdMaps {
                 account_markers,
                 session_slots,
-                message_times: HashMap::new(),
+                server_conversation_ids: stored.server_conversation_ids.into_iter().collect(),
+                session_epochs: stored.session_epochs.into_iter().collect(),
             }
         },
         Err(error) => {
@@ -226,6 +247,16 @@ fn save_account_markers(path: &Path, maps: &UpstreamIdMaps) -> std::io::Result<(
             .iter()
             .map(|(key, slot)| (key.clone(), slot.clone()))
             .collect(),
+        server_conversation_ids: maps
+            .server_conversation_ids
+            .iter()
+            .map(|(id, value)| (*id, value.clone()))
+            .collect(),
+        session_epochs: maps
+            .session_epochs
+            .iter()
+            .map(|(key, value)| (key.clone(), *value))
+            .collect(),
     };
     let data = serde_json::to_vec(&stored)?;
     let temporary = path.with_extension("json.tmp");
@@ -246,6 +277,82 @@ fn stable_id(namespace: &str, name: &str) -> String {
     .into_bytes();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn apply_model_capability_schema(json: &mut serde_json::Value, schema: &serde_json::Value) {
+    let Some(root) = json.as_object_mut() else {
+        return;
+    };
+    let Some(fields) = root
+        .get_mut("additionalModelRequestFields")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    let requested = fields
+        .get("output_config")
+        .or_else(|| fields.get("reasoning"))
+        .and_then(|value| value.get("effort"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase);
+    let Some(requested) = requested else {
+        return;
+    };
+    let schema_path = ["output_config", "reasoning"].into_iter().find(|path| {
+        schema
+            .pointer(&format!("/properties/{path}/properties/effort"))
+            .is_some()
+    });
+    fields.remove("output_config");
+    fields.remove("reasoning");
+    let Some(path) = schema_path else {
+        if fields.is_empty() {
+            root.remove("additionalModelRequestFields");
+        }
+        return;
+    };
+    let effort_schema = schema
+        .pointer(&format!("/properties/{path}/properties/effort"))
+        .expect("已定位的 effort schema");
+    let allowed: Vec<String> = effort_schema
+        .get("enum")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let selected = if allowed.is_empty() || allowed.contains(&requested) {
+        requested
+    } else {
+        let default = effort_schema
+            .get("default")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+            .filter(|value| allowed.contains(value));
+        let requested_rank = ["none", "low", "medium", "high", "xhigh", "max"]
+            .iter()
+            .position(|value| *value == requested);
+        let nearest = requested_rank.and_then(|rank| {
+            allowed
+                .iter()
+                .filter(|value| {
+                    ["none", "low", "medium", "high", "xhigh", "max"]
+                        .iter()
+                        .position(|candidate| candidate == value)
+                        .is_some_and(|candidate_rank| candidate_rank <= rank)
+                })
+                .max_by_key(|value| {
+                    ["none", "low", "medium", "high", "xhigh", "max"]
+                        .iter()
+                        .position(|candidate| candidate == value)
+                        .unwrap_or_default()
+                })
+                .cloned()
+        });
+        nearest.or(default).unwrap_or_else(|| allowed[0].clone())
+    };
+    fields.insert(path.to_string(), serde_json::json!({"effort": selected}));
 }
 
 fn conversation_group(credential_id: u64) -> &'static str {
@@ -281,6 +388,9 @@ fn assign_conversation_id(
     now: i64,
 ) -> (String, bool) {
     if conversation_group(credential_id) == "account" {
+        if let Some(id) = maps.server_conversation_ids.get(&credential_id) {
+            return (id.clone(), false);
+        }
         return (stable_id(marker_id, "conversation"), false);
     }
 
@@ -337,9 +447,23 @@ fn assign_conversation_id(
             model_id: model_id.to_string(),
             effort: effort.to_string(),
             last_used: now,
+            server_assigned: false,
         },
     );
     (conversation_id, true)
+}
+
+fn map_root_conversation_id(
+    marker_id: &str,
+    source_conversation_id: &str,
+    root_id: &str,
+    conversation_id: &str,
+) -> String {
+    if root_id == source_conversation_id {
+        conversation_id.to_string()
+    } else {
+        stable_id(marker_id, &format!("root:{root_id}"))
+    }
 }
 
 fn account_marker(map: &mut HashMap<u64, AccountMarker>, credential_id: u64) -> AccountMarker {
@@ -415,20 +539,48 @@ fn wrap_timed_user_message(message: &mut serde_json::Value, timestamp: &str) {
 }
 
 fn message_timestamp(
-    map: &mut HashMap<(u64, String, usize), String>,
-    key: (u64, String, usize),
+    map: &mut HashMap<(u64, String), i64>,
+    key: (u64, String),
+    index: usize,
     now: DateTime<chrono::FixedOffset>,
-) -> DateTime<chrono::FixedOffset> {
+) -> (DateTime<chrono::FixedOffset>, bool) {
     if let Some(timestamp) = map.get(&key) {
-        return DateTime::parse_from_rfc3339(timestamp).unwrap_or(now);
+        return (
+            DateTime::from_timestamp(timestamp.saturating_add(index as i64), 0)
+                .unwrap_or_else(|| now.to_utc())
+                .with_timezone(&now.timezone()),
+            false,
+        );
     }
     if map.len() >= UPSTREAM_ID_CACHE_CAPACITY
         && let Some(oldest) = map.keys().next().cloned()
     {
         map.remove(&oldest);
     }
-    map.insert(key, now.to_rfc3339());
-    now
+    map.insert(key, now.timestamp());
+    (now, true)
+}
+
+fn client_working_directory(json: &serde_json::Value) -> Option<String> {
+    let history = json
+        .pointer("/conversationState/history")
+        .and_then(serde_json::Value::as_array);
+    for message in history.into_iter().flatten() {
+        let Some(content) = message.pointer("/userInputMessage/content").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        for line in content.lines() {
+            for prefix in ["Working directory:", "Current working directory:"] {
+                if let Some(value) = line.trim().strip_prefix(prefix).map(str::trim)
+                    && value.starts_with('/')
+                    && !value.chars().any(char::is_control)
+                {
+                    return Some(value.to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 fn set_cli_working_directory(message: &mut serde_json::Value, working_directory: &str) {
@@ -537,6 +689,12 @@ fn log_cli_request_summary(
     );
 }
 
+struct ResponseApiFeature {
+    cache_key: String,
+    enabled: bool,
+    checked_at: Instant,
+}
+
 /// Kiro API Provider
 ///
 /// 核心组件，负责与 Kiro API 通信
@@ -545,9 +703,8 @@ fn log_cli_request_summary(
 pub struct KiroProvider {
     token_manager: Arc<MultiTokenManager>,
     cost_store: Option<crate::admin::costs::CostStore>,
-    /// Client 缓存：key = effective proxy config, value = reqwest::Client
-    /// 不同代理配置的凭据使用不同的 Client，共享相同代理的凭据复用 Client。
-    /// 带容量上限淘汰（全局代理 client 常驻），避免代理数量增长导致内存无界增长。
+    /// Client 缓存：key = 凭据 ID + effective proxy config，避免跨账号复用连接池。
+    /// 带容量上限淘汰，避免账号和代理数量增长导致内存无界增长。
     client_cache: Mutex<ClientCache>,
     /// TLS 后端配置
     tls_backend: TlsBackend,
@@ -563,6 +720,8 @@ pub struct KiroProvider {
     profile_resolution_attempted: Mutex<HashSet<u64>>,
     upstream_ids: Mutex<UpstreamIdMaps>,
     upstream_ids_path: Option<PathBuf>,
+    response_api_features: Mutex<HashMap<u64, ResponseApiFeature>>,
+    response_api_probe_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl KiroProvider {
@@ -623,6 +782,8 @@ impl KiroProvider {
             profile_resolution_attempted: Mutex::new(HashSet::new()),
             upstream_ids: Mutex::new(upstream_ids),
             upstream_ids_path,
+            response_api_features: Mutex::new(HashMap::new()),
+            response_api_probe_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -636,11 +797,66 @@ impl KiroProvider {
         }
     }
 
+    fn record_server_conversation_id(&self, credential_id: u64, source_id: &str, value: &str) {
+        if uuid::Uuid::parse_str(value).is_err() {
+            return;
+        }
+        let changed = {
+            let mut maps = self.upstream_ids.lock();
+            if conversation_group(credential_id) == "account" {
+                if maps.server_conversation_ids.contains_key(&credential_id) {
+                    false
+                } else {
+                    maps.server_conversation_ids.insert(credential_id, value.to_string());
+                    true
+                }
+            } else {
+                let key = (credential_id, source_id.to_string());
+                maps.session_slots.get_mut(&key).is_some_and(|slot| {
+                    let changed = slot.conversation_id != value || !slot.server_assigned;
+                    slot.conversation_id = value.to_string();
+                    slot.server_assigned = true;
+                    changed
+                })
+            }
+        };
+        if changed {
+            self.persist_account_markers();
+        }
+    }
+
     fn prepare_cli_request(&self, credential_id: u64, body: &str, trace_id: Option<&str>) -> String {
+        self.prepare_cli_request_at(
+            credential_id,
+            body,
+            trace_id,
+            chrono::Local::now().fixed_offset(),
+        )
+    }
+
+    fn prepare_cli_request_at(
+        &self,
+        credential_id: u64,
+        body: &str,
+        trace_id: Option<&str>,
+        now: DateTime<chrono::FixedOffset>,
+    ) -> String {
         let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
             return body.to_string();
         };
+        let model_id = json
+            .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if let Some(schema) = self
+            .token_manager
+            .model_additional_request_fields_schema(credential_id, &model_id)
+        {
+            apply_model_capability_schema(&mut json, &schema);
+        }
         let effort = request_effort(&json).to_string();
+        let client_working_directory = client_working_directory(&json);
         let Some(state) = json
             .get_mut("conversationState")
             .and_then(|value| value.as_object_mut())
@@ -656,18 +872,12 @@ impl KiroProvider {
         if !had_marker {
             self.persist_account_markers();
         }
-        let working_directory = marker.working_directory;
-        let now = Utc::now().fixed_offset();
+        let working_directory = client_working_directory
+            .unwrap_or_else(|| marker.working_directory.clone());
         if let Some(current_message) = state.get_mut("currentMessage") {
             set_cli_working_directory(current_message, &working_directory);
             wrap_timed_user_message(current_message, &official_time(now, false));
         }
-        let model_id = state
-            .get("currentMessage")
-            .and_then(|message| message.pointer("/userInputMessage/modelId"))
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_string();
         let model_name = self
             .token_manager
             .model_display_name(&model_id)
@@ -693,6 +903,21 @@ impl KiroProvider {
             "conversationId".to_string(),
             serde_json::Value::String(conversation_id.clone()),
         );
+        if let Some(root_id) = state
+            .get("rootConversationId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        {
+            state.insert(
+                "rootConversationId".to_string(),
+                serde_json::Value::String(map_root_conversation_id(
+                    &marker.id,
+                    &source_conversation_id,
+                    &root_id,
+                    &conversation_id,
+                )),
+            );
+        }
         let Some(history) = state.get_mut("history").and_then(|value| value.as_array_mut()) else {
             log_cli_request_summary(credential_id, trace_id, &json, &working_directory);
             return serde_json::to_string(&json).unwrap_or(body.to_string());
@@ -704,6 +929,7 @@ impl KiroProvider {
                     | Some(crate::anthropic::converter::THINKING_CONFIG_ACK)
             )
         });
+        let mut epoch_changed = false;
         for (index, message) in history.iter_mut().enumerate() {
             set_cli_working_directory(message, &working_directory);
             if index == 0 && has_synthetic_system_pair {
@@ -723,13 +949,16 @@ impl KiroProvider {
                 continue;
             }
             if message.get("userInputMessage").is_some() {
-                let timestamp = message_timestamp(
-                    &mut self.upstream_ids.lock().message_times,
-                    (credential_id, conversation_id.clone(), index),
+                let (timestamp, changed) = message_timestamp(
+                    &mut self.upstream_ids.lock().session_epochs,
+                    (credential_id, source_conversation_id.clone()),
+                    index,
                     now,
                 );
+                epoch_changed |= changed;
                 wrap_timed_user_message(message, &official_time(timestamp, true));
             }
+            let message_source = serde_json::to_string(message).unwrap_or_default();
             let Some(assistant) = message
                 .get_mut("assistantResponseMessage")
                 .and_then(|value| value.as_object_mut())
@@ -742,10 +971,107 @@ impl KiroProvider {
             else {
                 continue;
             };
-            let message_id = stable_id(&conversation_id, &index.to_string());
+            let message_id = stable_id(
+                &marker.id,
+                &format!(
+                    "message:{source_conversation_id}:{index}:{}",
+                    message_source
+                ),
+            );
             assistant.insert("messageId".to_string(), serde_json::Value::String(message_id));
         }
+        if epoch_changed {
+            self.persist_account_markers();
+        }
         log_cli_request_summary(credential_id, trace_id, &json, &working_directory);
+        serde_json::to_string(&json).unwrap_or(body.to_string())
+    }
+
+    fn prepare_ide_request(&self, credential_id: u64, body: &str) -> String {
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(body) else {
+            return body.to_string();
+        };
+        if let Some(model_id) = json
+            .pointer("/conversationState/currentMessage/userInputMessage/modelId")
+            .and_then(serde_json::Value::as_str)
+            && let Some(schema) = self
+                .token_manager
+                .model_additional_request_fields_schema(credential_id, model_id)
+        {
+            apply_model_capability_schema(&mut json, &schema);
+        }
+        let effort = request_effort(&json).to_string();
+        let Some(state) = json
+            .get_mut("conversationState")
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            return body.to_string();
+        };
+        let source_conversation_id = state
+            .get("conversationId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let model_id = state
+            .get("currentMessage")
+            .and_then(|message| message.pointer("/userInputMessage/modelId"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let had_marker = self
+            .upstream_ids
+            .lock()
+            .account_markers
+            .contains_key(&credential_id);
+        let marker = account_marker(&mut self.upstream_ids.lock().account_markers, credential_id);
+        let (conversation_id, slot_changed) = assign_conversation_id(
+            &mut self.upstream_ids.lock(),
+            &marker.id,
+            credential_id,
+            &source_conversation_id,
+            model_id,
+            &effort,
+            Utc::now().timestamp(),
+        );
+        state.insert(
+            "conversationId".to_string(),
+            serde_json::Value::String(conversation_id.clone()),
+        );
+        if let Some(root_id) = state
+            .get("rootConversationId")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        {
+            state.insert(
+                "rootConversationId".to_string(),
+                serde_json::Value::String(map_root_conversation_id(
+                    &marker.id,
+                    &source_conversation_id,
+                    &root_id,
+                    &conversation_id,
+                )),
+            );
+        }
+        if let Some(history) = state.get_mut("history").and_then(serde_json::Value::as_array_mut) {
+            for message in history {
+                if let Some(assistant) = message
+                    .get_mut("assistantResponseMessage")
+                    .and_then(serde_json::Value::as_object_mut)
+                    && let Some(existing) = assistant
+                        .get("messageId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|value| !value.is_empty())
+                {
+                    let id = stable_id(
+                        &marker.id,
+                        &format!("ide-message:{source_conversation_id}:{existing}"),
+                    );
+                    assistant.insert("messageId".to_string(), serde_json::Value::String(id));
+                }
+            }
+        }
+        if !had_marker || slot_changed {
+            self.persist_account_markers();
+        }
         serde_json::to_string(&json).unwrap_or(body.to_string())
     }
 
@@ -756,7 +1082,8 @@ impl KiroProvider {
         let global_proxy = self.token_manager.proxy();
         cache.set_global_proxy(global_proxy.clone());
         let effective = credentials.effective_proxy(global_proxy.as_ref());
-        if let Some(client) = cache.get(&effective) {
+        let credential_id = credentials.id.unwrap_or_default();
+        if let Some(client) = cache.get(credential_id, &effective) {
             return Ok(client);
         }
         let config = self.token_manager.config();
@@ -767,8 +1094,94 @@ impl KiroProvider {
             config.upstream_connect_timeout_secs,
             config.upstream_read_timeout_secs,
         )?;
-        cache.insert(effective, client.clone());
+        cache.insert(credential_id, effective, client.clone());
         Ok(client)
+    }
+
+    async fn response_api_enabled(
+        &self,
+        credentials: &KiroCredentials,
+        token: &str,
+        machine_id: &str,
+    ) -> bool {
+        let id = credentials.id.unwrap_or_default();
+        let mut hash = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut hash, token.as_bytes());
+        sha2::Digest::update(&mut hash, b"\0");
+        sha2::Digest::update(
+            &mut hash,
+            credentials.streaming_profile_arn().unwrap_or_default().as_bytes(),
+        );
+        let cache_key = format!("{:x}", sha2::Digest::finalize(hash));
+        if let Some(feature) = self.response_api_features.lock().get(&id)
+            && feature.cache_key == cache_key
+        {
+            let ttl = if feature.enabled { 900 } else { 60 };
+            if feature.checked_at.elapsed() < Duration::from_secs(ttl) {
+                return feature.enabled;
+            }
+        }
+
+        let lock = self
+            .response_api_probe_locks
+            .lock()
+            .entry(id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        if let Some(feature) = self.response_api_features.lock().get(&id)
+            && feature.cache_key == cache_key
+        {
+            let ttl = if feature.enabled { 900 } else { 60 };
+            if feature.checked_at.elapsed() < Duration::from_secs(ttl) {
+                return feature.enabled;
+            }
+        }
+
+        let result = async {
+            let client = self.client_for(credentials)?;
+            let config = self.token_manager.config();
+            let version = crate::kiro::kiro_version::effective(&config.kiro_version);
+            let host = self
+                .token_manager
+                .api_domain()
+                .runtime_host(credentials.effective_api_region(config));
+            let url = crate::kiro::response_api::feature_configuration_url(&host, &version);
+            let mut request = client
+                .get(url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("user-agent", format!("KiroIDE-{version}-{machine_id}"))
+                .timeout(Duration::from_secs(5));
+            if let Some(arn) = credentials.streaming_profile_arn() {
+                request = request.header("x-amzn-kiro-profile-arn", arn);
+            }
+            if let Some(token_type) = credentials.ide_token_type_header() {
+                request = request.header("TokenType", token_type);
+            }
+            let response = request.send().await?;
+            if !response.status().is_success() {
+                anyhow::bail!("featureConfiguration 返回 {}", response.status());
+            }
+            let value: serde_json::Value = response.json().await?;
+            Ok(crate::kiro::response_api::create_response_enabled(&value))
+        }
+        .await;
+        let enabled = match result {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                tracing::debug!(credential_id = id, error = %error, "Responses 功能配置探测失败，沿用 GenerateAssistantResponse");
+                false
+            }
+        };
+        self.response_api_features.lock().insert(
+            id,
+            ResponseApiFeature {
+                cache_key,
+                enabled,
+                checked_at: Instant::now(),
+            },
+        );
+        enabled
     }
 
     /// 根据凭据选择 endpoint 实现
@@ -1080,7 +1493,7 @@ impl KiroProvider {
                     .clone()
             };
 
-            let rctx = RequestContext {
+            let mut rctx = RequestContext {
                 credentials: &ctx.credentials,
                 token: &ctx.token,
                 machine_id: &machine_id,
@@ -1095,6 +1508,7 @@ impl KiroProvider {
 
             let url = endpoint.mcp_url(&rctx);
             let body = endpoint.transform_mcp_body(request_body, &rctx);
+            rctx.body_len = body.len();
 
             let client = match self.client_for(&ctx.credentials) {
                 Ok(client) => client,
@@ -1159,12 +1573,18 @@ impl KiroProvider {
                             .report_failure_for_request(ctx.id, None, group);
                     }
                     last_error = Some(e.into());
-                    Self::note_credential_attempt(
+                    let exhausted_current = Self::note_credential_attempt(
                         &mut attempts_per_credential,
                         &mut exhausted,
                         ctx.id,
                         max_retries_per_credential,
                     );
+                    if !has_own_proxy {
+                        if exhausted_current {
+                            break;
+                        }
+                        retry_current_credential = Some(ctx.id);
+                    }
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
                     }
@@ -1435,6 +1855,12 @@ impl KiroProvider {
                     ctx.id,
                     max_retries_per_credential,
                 );
+                if status.as_u16() != 429 {
+                    if switched {
+                        break;
+                    }
+                    retry_current_credential = Some(ctx.id);
+                }
 
                 if attempt + 1 < max_retries {
                     // 429 限流用更长退避；408/5xx 与"已决定换号"仍用通用快速退避
@@ -1530,6 +1956,7 @@ impl KiroProvider {
 
         // 尝试从请求体中提取模型信息
         let (model, session_id) = Self::extract_routing_hints(request_body);
+        let request_time = chrono::Local::now().fixed_offset();
 
         for attempt in 0..max_retries {
             let attempt_start = Instant::now();
@@ -1681,18 +2108,45 @@ impl KiroProvider {
                 has_conversation_history: false,
             };
 
-            let upstream_body = if endpoint_name == "cli" {
-                self.prepare_cli_request(ctx.id, &effective_body, sink.and_then(TraceSink::request_id))
-            } else {
-                effective_body.to_string()
+            let upstream_body = match endpoint_name {
+                "cli" => self.prepare_cli_request_at(
+                    ctx.id,
+                    &effective_body,
+                    sink.and_then(TraceSink::request_id),
+                    request_time,
+                ),
+                "ide" => self.prepare_ide_request(ctx.id, &effective_body),
+                _ => effective_body.to_string(),
             };
             rctx.has_conversation_history = has_conversation_history(&upstream_body);
-            let url = endpoint.api_url(&rctx);
-            let body = endpoint.transform_api_body(&upstream_body, &rctx);
+            let use_response_api = endpoint_name == "ide"
+                && self
+                    .response_api_enabled(&ctx.credentials, &ctx.token, &machine_id)
+                    .await;
+            let response_request = if use_response_api {
+                match crate::kiro::response_api::convert_request(&upstream_body, &rctx) {
+                    Ok(body) => Some((crate::kiro::response_api::request_url(&rctx.runtime_host()), body)),
+                    Err(error) => {
+                        tracing::warn!(credential_id = ctx.id, error = %error, "Responses 请求转换失败，回退 GenerateAssistantResponse");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let use_response_api = response_request.is_some();
+            let (url, body) = if let Some((url, body)) = response_request {
+                (url, body)
+            } else {
+                let url = endpoint.api_url(&rctx);
+                let body = endpoint.transform_api_body(&upstream_body, &rctx);
+                (url, body)
+            };
             rctx.body_len = body.len();
 
             tracing::debug!(
                 endpoint = endpoint.name(),
+                response_api = use_response_api,
                 url,
                 body_len = body.len(),
                 "上游请求已构建"
@@ -1700,11 +2154,17 @@ impl KiroProvider {
 
             // 一次尝试使用同一个 Client；热更新在下一次请求或重试时生效。
             let client = self.client_for(&ctx.credentials)?;
-            let base = client
-                .post(&url)
-                .body(body)
-                .header("content-type", endpoint.content_type());
-            let request = endpoint.decorate_api(base, &rctx);
+            let content_type = if use_response_api {
+                "application/json"
+            } else {
+                endpoint.content_type()
+            };
+            let base = client.post(&url).body(body).header("content-type", content_type);
+            let request = if use_response_api {
+                crate::kiro::response_api::decorate_request(base, &rctx)
+            } else {
+                endpoint.decorate_api(base, &rctx)
+            };
 
             // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
             let request = request
@@ -1762,12 +2222,18 @@ impl KiroProvider {
                         exhausted.insert(ctx.id);
                     }
                     last_error = Some(e.into());
-                    Self::note_credential_attempt(
+                    let exhausted_current = Self::note_credential_attempt(
                         &mut attempts_per_credential,
                         &mut exhausted,
                         ctx.id,
                         max_retries_per_credential,
                     );
+                    if !has_own_proxy {
+                        if exhausted_current {
+                            break;
+                        }
+                        retry_current_credential = Some(ctx.id);
+                    }
                     if attempt + 1 < max_retries {
                         sleep(Self::retry_delay(attempt)).await;
                     }
@@ -1775,6 +2241,11 @@ impl KiroProvider {
                 }
             };
 
+            let response = if use_response_api && response.status().is_success() {
+                crate::kiro::response_api::response_to_event_stream(response)
+            } else {
+                response
+            };
             let status = response.status();
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
@@ -1795,6 +2266,14 @@ impl KiroProvider {
                     .report_success_for_request(ctx.id, model.as_deref());
                 if let Some(session) = session_id.as_deref() {
                     self.token_manager.bind_session(session, ctx.id);
+                }
+                if let Some(source) = session_id.as_deref()
+                    && let Some(server_id) = response
+                        .headers()
+                        .get("x-amzn-kiro-conversation-id")
+                        .and_then(|value| value.to_str().ok())
+                {
+                    self.record_server_conversation_id(ctx.id, source, server_id);
                 }
                 return Ok(KiroCallResult {
                     response,
@@ -1827,6 +2306,11 @@ impl KiroProvider {
                     }
                     return Err(error.into());
                 }
+            };
+            let body = if use_response_api {
+                crate::kiro::response_api::normalize_error_body(&body)
+            } else {
+                body
             };
 
             if status.is_server_error()
@@ -2228,7 +2712,7 @@ impl KiroProvider {
             }
 
             // 走到这里的 429 是已允许自动重试的容量类错误；不禁用或切换凭据。
-            // 408/5xx 按请求预算重试，用尽当前凭据预算后切换。
+            // 408/5xx 固定当前凭据重试，用尽该账号预算后返回真实错误。
             if matches!(status.as_u16(), 408 | 429) || status.is_server_error() {
                 tracing::warn!(
                     "API 请求失败（上游瞬态错误，尝试 {}/{}）: {} {}",
@@ -2297,6 +2781,12 @@ impl KiroProvider {
                     ctx.id,
                     max_retries_per_credential,
                 );
+                if status.as_u16() != 429 {
+                    if switched {
+                        break;
+                    }
+                    retry_current_credential = Some(ctx.id);
+                }
 
                 if attempt + 1 < max_retries {
                     // 429 限流用更长退避给账号配额恢复时间；408/5xx 仍用通用快速退避。
@@ -2934,12 +3424,15 @@ mod retry_integration_tests {
         assert!(state["history"][1]["assistantResponseMessage"].get("messageId").is_none());
         let message_id = state["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap();
         assert_eq!(message_id, retry_value["conversationState"]["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap());
+        let other_session_message_id = other_session["conversationState"]["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap();
+        assert_ne!(message_id, other_session_message_id);
         let other_message_id = other_state["history"][2]["assistantResponseMessage"]["messageId"].as_str().unwrap();
         assert_eq!(uuid::Uuid::parse_str(message_id).unwrap().get_version(), Some(uuid::Version::Random));
         assert_ne!(message_id, other_message_id);
         let current_content = state["currentMessage"]["userInputMessage"]["content"].as_str().unwrap();
         assert!(current_content.starts_with("--- CONTEXT ENTRY BEGIN ---\nCurrent time: "));
-        assert!(current_content.contains("+00:00"));
+        let local_offset = chrono::Local::now().offset().to_string();
+        assert!(current_content.contains(&local_offset));
         assert!(current_content.ends_with("--- USER MESSAGE BEGIN ---\nnext\n--- USER MESSAGE END ---"));
 
         let cwd = state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()).unwrap();
@@ -2950,7 +3443,7 @@ mod retry_integration_tests {
         assert_eq!(state.pointer("/history/0/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
         assert_ne!(other_state.pointer("/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some(cwd));
 
-        let restarted = KiroProvider::new(manager, endpoints, "mock".to_string());
+        let restarted = KiroProvider::new(manager.clone(), endpoints.clone(), "mock".to_string());
         let restored: serde_json::Value = serde_json::from_str(&restarted.prepare_cli_request(1, body, Some("test-trace"))).unwrap();
         let restored_state = &restored["conversationState"];
         assert_eq!(restored_state["conversationId"].as_str(), Some(conversation_id));
@@ -2966,9 +3459,76 @@ mod retry_integration_tests {
         assert!(!has_conversation_history(r#"{"conversationState":{"history":[{"userInputMessage":{"content":"system"}},{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}}]}}"#));
         assert!(!has_conversation_history(r#"{"conversationState":{"history":[{"userInputMessage":{"content":"system"}},{"assistantResponseMessage":{"content":"I will fully incorporate this information when generating my responses, and explicitly acknowledge relevant parts of the summary when answering questions."}}]}}"#));
         assert!(has_conversation_history(body));
+
+        let rooted_body = body.replace(
+            "\"conversationId\":\"client-derived\"",
+            "\"conversationId\":\"client-derived\",\"rootConversationId\":\"root-client\"",
+        );
+        let rooted: serde_json::Value = serde_json::from_str(&provider.prepare_cli_request(1, &rooted_body, Some("test-trace"))).unwrap();
+        assert_ne!(rooted["conversationState"]["rootConversationId"].as_str(), Some("root-client"));
+        let rooted_retry: serde_json::Value = serde_json::from_str(&provider.prepare_cli_request(1, &rooted_body, Some("test-trace"))).unwrap();
+        assert_eq!(rooted["conversationState"]["rootConversationId"], rooted_retry["conversationState"]["rootConversationId"]);
+
+        let ide_body = r#"{"conversationState":{"conversationId":"client-derived","rootConversationId":"client-derived","currentMessage":{"userInputMessage":{"modelId":"test-model"}},"history":[{"assistantResponseMessage":{"messageId":"client-message","content":"answer"}}]}}"#;
+        let ide_first: serde_json::Value = serde_json::from_str(&provider.prepare_ide_request(1, ide_body)).unwrap();
+        let ide_retry: serde_json::Value = serde_json::from_str(&provider.prepare_ide_request(1, ide_body)).unwrap();
+        let ide_other: serde_json::Value = serde_json::from_str(&provider.prepare_ide_request(2, ide_body)).unwrap();
+        assert_eq!(ide_first, ide_retry);
+        assert_ne!(ide_first["conversationState"]["conversationId"], ide_other["conversationState"]["conversationId"]);
+        assert_ne!(ide_first["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"], ide_other["conversationState"]["history"][0]["assistantResponseMessage"]["messageId"]);
+        assert_eq!(ide_first["conversationState"]["rootConversationId"], ide_first["conversationState"]["conversationId"]);
+
+        let real_cwd_body = body.replace(
+            "question\\n</client_system_prompt>",
+            "Working directory: /Users/real/project\\nquestion\\n</client_system_prompt>",
+        );
+        let real_cwd: serde_json::Value = serde_json::from_str(&provider.prepare_cli_request(1, &real_cwd_body, Some("test-trace"))).unwrap();
+        assert_eq!(real_cwd.pointer("/conversationState/currentMessage/userInputMessage/userInputMessageContext/envState/currentWorkingDirectory").and_then(|value| value.as_str()), Some("/Users/real/project"));
+
+        let history_body = r#"{"conversationState":{"conversationId":"history-client","history":[{"userInputMessage":{"content":"old"}},{"assistantResponseMessage":{"content":"answer"}}],"currentMessage":{"userInputMessage":{"content":"next","modelId":"test-model"}}}}"#;
+        let history_first: serde_json::Value = serde_json::from_str(&provider.prepare_cli_request(1, history_body, Some("test-trace"))).unwrap();
+        let history_restarted = KiroProvider::new(manager.clone(), endpoints.clone(), "mock".to_string());
+        let history_restored: serde_json::Value = serde_json::from_str(&history_restarted.prepare_cli_request(1, history_body, Some("test-trace"))).unwrap();
+        assert_eq!(history_first["conversationState"]["history"][0]["userInputMessage"]["content"], history_restored["conversationState"]["history"][0]["userInputMessage"]["content"]);
+
+        let server_id = uuid::Uuid::new_v4().to_string();
+        provider.record_server_conversation_id(1, "client-derived", &server_id);
+        let adopted: serde_json::Value = serde_json::from_str(&provider.prepare_cli_request(1, body, Some("test-trace"))).unwrap();
+        assert_eq!(adopted["conversationState"]["conversationId"].as_str(), Some(server_id.as_str()));
+        let server_slot_id = uuid::Uuid::new_v4().to_string();
+        provider.record_server_conversation_id(2, "client-derived", &server_slot_id);
+        let loaded = load_upstream_ids(Some(&dir.join("account_markers.json")));
+        let slot = loaded.session_slots.get(&(2, "client-derived".to_string())).unwrap();
+        assert!(slot.server_assigned);
+        assert_eq!(slot.conversation_id, server_slot_id);
         drop(provider);
         drop(restarted);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_capability_schema_selects_supported_path_and_effort() {
+        let schema = serde_json::json!({
+            "properties": {
+                "reasoning": {
+                    "properties": {
+                        "effort": {"enum": ["low", "medium", "high"], "default": "medium"}
+                    }
+                }
+            }
+        });
+        let mut request = serde_json::json!({
+            "additionalModelRequestFields": {"output_config": {"effort": "xhigh"}}
+        });
+        apply_model_capability_schema(&mut request, &schema);
+        assert_eq!(request.pointer("/additionalModelRequestFields/reasoning/effort").and_then(|value| value.as_str()), Some("high"));
+        assert!(request.pointer("/additionalModelRequestFields/output_config").is_none());
+
+        let mut unsupported = serde_json::json!({
+            "additionalModelRequestFields": {"output_config": {"effort": "high"}}
+        });
+        apply_model_capability_schema(&mut unsupported, &serde_json::json!({"properties": {}}));
+        assert!(unsupported.get("additionalModelRequestFields").is_none());
     }
 
     #[test]
@@ -3091,7 +3651,7 @@ mod retry_integration_tests {
     }
 
     #[tokio::test]
-    async fn exhausted_sticky_account_is_skipped_and_success_rebinds_session() {
+    async fn generic_failure_keeps_sticky_account_without_cross_account_replay() {
         let mut config = Config::default();
         config.max_retries_per_credential = 1;
         config.max_total_retries = 2;
@@ -3101,15 +3661,18 @@ mod retry_integration_tests {
         )
         .await;
         provider.token_manager.bind_session("retry-test", 1);
-        let result = provider.call_api(REQUEST, None, None).await.unwrap();
-        assert_eq!(server.responses.lock().credential_ids, vec![1, 2]);
-        drop(result);
+        let error = match provider.call_api(REQUEST, None, None).await {
+            Ok(_) => panic!("上游 503 应直接返回错误"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("temporary outage"));
+        assert_eq!(server.responses.lock().credential_ids, vec![1]);
         let (context, route) = provider
             .token_manager
             .acquire_context_routed(Some("test-model"), None, Some("retry-test"))
             .await
             .unwrap();
-        assert_eq!(context.id, 2);
+        assert_eq!(context.id, 1);
         assert_eq!(route.sticky_outcome.as_str(), "hit");
         assert!(
             provider
@@ -3139,14 +3702,14 @@ mod retry_integration_tests {
             message.contains("503") && message.contains("temporary outage"),
             "{message}"
         );
-        assert_eq!(server.responses.lock().credential_ids, vec![1, 2]);
+        assert_eq!(server.responses.lock().credential_ids, vec![1]);
         let snapshot = provider.token_manager.snapshot();
         assert_eq!(snapshot.active_concurrency, 0);
         assert!(snapshot.entries.iter().all(|entry| !entry.disabled));
     }
 
     #[tokio::test]
-    async fn capacity_pin_does_not_survive_a_later_generic_failure() {
+    async fn capacity_pin_is_retained_for_a_later_generic_failure() {
         let mut config = Config::default();
         config.max_retries_per_credential = 2;
         config.max_total_retries = 3;
@@ -3158,9 +3721,12 @@ mod retry_integration_tests {
             ],
         )
         .await;
-        let result = provider.call_api(REQUEST, None, None).await.unwrap();
-        assert_eq!(server.responses.lock().credential_ids, vec![1, 1, 2]);
-        assert_eq!(result.credential_id, 2);
+        let error = match provider.call_api(REQUEST, None, None).await {
+            Ok(_) => panic!("上游 503 应直接返回错误"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("temporary outage"));
+        assert_eq!(server.responses.lock().credential_ids, vec![1, 1]);
     }
 }
 

@@ -205,8 +205,7 @@ async fn refresh_social_token(
 
     let refresh_url = format!("https://prod.{}.auth.desktop.kiro.dev/refreshToken", region);
     let refresh_domain = format!("prod.{}.auth.desktop.kiro.dev", region);
-    let machine_id = machine_id::generate_from_credentials(credentials, config);
-    let kiro_version = crate::kiro::kiro_version::effective(&config.kiro_version);
+    let cli_version = &config.cli_version;
 
     let client = build_client(proxy, 60, config.tls_backend)?;
     let body = RefreshRequest {
@@ -217,10 +216,7 @@ async fn refresh_social_token(
         .post(&refresh_url)
         .header("Accept", "application/json, text/plain, */*")
         .header("Content-Type", "application/json")
-        .header(
-            "User-Agent",
-            format!("KiroIDE-{}-{}", kiro_version, machine_id),
-        )
+        .header("User-Agent", format!("KiroCLI/{cli_version}"))
         .header("Accept-Encoding", "gzip, compress, deflate, br")
         .header("host", &refresh_domain)
         .header("Connection", "close")
@@ -301,14 +297,8 @@ async fn refresh_idc_token(
     // 优先级：凭据.auth_region > 凭据.region > config.auth_region > config.region
     let region = credentials.effective_auth_region(config);
     let refresh_url = format!("https://oidc.{}.amazonaws.com/token", region);
-    let os_name = &config.system_version;
-    let node_version = &config.node_version;
-
-    let x_amz_user_agent = "aws-sdk-js/3.980.0 KiroIDE";
-    let user_agent = format!(
-        "aws-sdk-js/3.980.0 ua/2.1 os/{} lang/js md/nodejs#{} api/sso-oidc#3.980.0 m/E KiroIDE",
-        os_name, node_version
-    );
+    let x_amz_user_agent = crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, "ssooidc", "1.100.0");
+    let user_agent = crate::kiro::endpoint::cli::cli_user_agent(config, "ssooidc", "1.100.0");
 
     let client = build_client(proxy, 60, config.tls_backend)?;
     let body = IdcRefreshRequest {
@@ -325,7 +315,7 @@ async fn refresh_idc_token(
         .header("user-agent", &user_agent)
         .header("host", format!("oidc.{}.amazonaws.com", region))
         .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=4")
+        .header("amz-sdk-request", "attempt=1; max=3")
         .header("Connection", "close")
         .json(&body)
         .send()
@@ -2059,6 +2049,21 @@ impl MultiTokenManager {
                 .find(|model| model.model_id.eq_ignore_ascii_case(model_id))
                 .and_then(|model| model.model_name.clone())
                 .filter(|name| !name.trim().is_empty())
+        })
+    }
+
+    pub fn model_additional_request_fields_schema(
+        &self,
+        id: u64,
+        model_id: &str,
+    ) -> Option<serde_json::Value> {
+        self.model_cache.lock().get(&id).and_then(|entry| {
+            entry
+                .response
+                .models
+                .iter()
+                .find(|model| model.model_id.eq_ignore_ascii_case(model_id))
+                .and_then(|model| model.additional_model_request_fields_schema.clone())
         })
     }
 
@@ -5119,7 +5124,9 @@ impl MultiTokenManager {
         validated_cred.region = new_cred.region;
         validated_cred.auth_region = new_cred.auth_region;
         validated_cred.api_region = new_cred.api_region;
-        validated_cred.machine_id = new_cred.machine_id;
+        validated_cred.machine_id = new_cred.machine_id.or_else(|| {
+            Some(machine_id::generate_from_credentials(&validated_cred, &self.config))
+        });
         validated_cred.email = new_cred.email;
         validated_cred.proxy_url = new_cred.proxy_url;
         validated_cred.proxy_username = new_cred.proxy_username;
@@ -9150,6 +9157,7 @@ mod tests {
                     model_name: None,
                     description: None,
                     token_limits: None,
+                    additional_model_request_fields_schema: None,
                 })
                 .collect(),
             next_token: None,

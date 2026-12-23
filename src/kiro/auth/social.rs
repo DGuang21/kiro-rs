@@ -1,6 +1,6 @@
 //! Kiro IDE Social 登录流程（Portal PKCE OAuth）
 //!
-//! 复现 Kiro IDE 的 portal-auth-provider 流程：
+//! 复现 Kiro CLI 的 portal-auth-provider 流程：
 //! 1. 生成 PKCE code_verifier + code_challenge
 //! 2. 启本地 HTTP 回调服务器
 //! 3. 返回 portal URL 供用户在浏览器完成登录
@@ -22,7 +22,7 @@ pub const KIRO_PORTAL_URL: &str = "https://app.kiro.dev";
 /// Kiro auth service 默认端点
 pub const KIRO_AUTH_ENDPOINT: &str = "https://prod.us-east-1.auth.desktop.kiro.dev";
 
-/// 与 IDE 一致的本地回调端口候选列表
+/// 与 CLI 一致的本地回调端口候选列表
 const CALLBACK_PORTS: &[u16] = &[
     3128, 4649, 6588, 8008, 9091, 49153, 50153, 51153, 52153, 53153,
 ];
@@ -276,7 +276,7 @@ pub fn generate_pkce() -> (String, String) {
 /// 构建供用户在浏览器中访问的 portal URL
 pub fn build_portal_url(state: &str, code_challenge: &str, redirect_uri: &str) -> String {
     let params = format!(
-        "state={}&code_challenge={}&code_challenge_method=S256&redirect_uri={}&redirect_from=KiroIDE",
+        "state={}&code_challenge={}&code_challenge_method=S256&redirect_uri={}&redirect_from=KiroCLI",
         urlencoding::encode(state),
         urlencoding::encode(code_challenge),
         urlencoding::encode(redirect_uri),
@@ -325,8 +325,7 @@ pub async fn exchange_code_for_token(
         invitation_code: None,
     };
 
-    let kiro_version = &config.kiro_version;
-    let user_agent = format!("KiroIDE-{}", kiro_version);
+    let user_agent = format!("KiroCLI/{}", config.cli_version);
 
     let resp = client
         .post(&url)

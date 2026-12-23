@@ -1017,6 +1017,19 @@ impl KiroCredentials {
         }
     }
 
+    /// 当前 IDE 协议使用的 TokenType；IdC 在 IDE 中显式标记为 SSO_OIDC。
+    pub fn ide_token_type_header(&self) -> Option<&'static str> {
+        if self
+            .auth_method
+            .as_deref()
+            .is_some_and(|method| matches!(canonicalize_auth_method_value(method), "idc" | "builder-id" | "iam"))
+        {
+            Some("SSO_OIDC")
+        } else {
+            self.token_type_header()
+        }
+    }
+
     /// 返回「可发送给上游」的真实 profileArn（跳过 BuilderID 占位符）。
     ///
     /// - 真实 ARN（含 Social 共享 ARN）→ 原样返回；
@@ -2120,6 +2133,9 @@ mod tests {
         cred.auth_method = Some("social".to_string());
         assert!(!cred.is_external_idp_credential());
         assert_eq!(cred.token_type_header(), None);
+        cred.auth_method = Some("idc".into());
+        assert_eq!(cred.token_type_header(), None);
+        assert_eq!(cred.ide_token_type_header(), Some("SSO_OIDC"));
 
         cred.auth_method = Some("api_key".to_string());
         assert_eq!(cred.token_type_header(), Some("API_KEY"));

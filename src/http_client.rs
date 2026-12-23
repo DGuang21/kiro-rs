@@ -119,6 +119,7 @@ fn client_builder(
 ) -> anyhow::Result<reqwest::ClientBuilder> {
     // Match the official CLI's HTTP/1.1 transport and aws-lc-rs TLS provider.
     let mut builder = Client::builder()
+        .no_proxy()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
         .pool_idle_timeout(Some(Duration::from_secs(300)))

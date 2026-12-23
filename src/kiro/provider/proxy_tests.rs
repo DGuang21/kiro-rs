@@ -215,36 +215,70 @@ fn client_cache_preserves_capacity_across_proxy_promotion_and_demotion() {
     let newest = key(31004);
     let mut cache = ClientCache::new(original.clone(), client.clone(), 2);
 
-    cache.insert(first.clone(), client.clone());
-    cache.insert(promoted.clone(), client.clone());
-    cache.insert(newest.clone(), client.clone());
-    assert!(cache.get(&first).is_none());
-    assert!(cache.get(&original).is_some());
+    cache.insert(1, first.clone(), client.clone());
+    cache.insert(1, promoted.clone(), client.clone());
+    cache.insert(1, newest.clone(), client.clone());
+    assert!(cache.get(1, &first).is_none());
+    assert!(cache.get(0, &original).is_some());
     assert_eq!(cache.map.len(), 3);
 
     // A previously evictable credential proxy becomes the global proxy. Its
     // old queue position must not cause it to be evicted by subsequent inserts.
     cache.set_global_proxy(promoted.clone());
-    assert!(cache.get(&original).is_none());
-    cache.insert(original.clone(), client.clone());
-    cache.insert(first.clone(), client.clone());
-    cache.insert(newest.clone(), client.clone());
-    assert!(cache.get(&promoted).is_some());
-    assert!(cache.get(&original).is_none());
-    assert!(cache.get(&first).is_some());
-    assert!(cache.get(&newest).is_some());
+    assert!(cache.get(1, &original).is_none());
+    cache.insert(1, original.clone(), client.clone());
+    cache.insert(1, first.clone(), client.clone());
+    cache.insert(1, newest.clone(), client.clone());
+    assert!(cache.get(0, &promoted).is_some());
+    assert!(cache.get(1, &original).is_none());
+    assert!(cache.get(1, &first).is_some());
+    assert!(cache.get(1, &newest).is_some());
     assert_eq!(cache.map.len(), 3);
 
     // Clearing the global proxy protects the direct client. The former global
     // proxy, if requested again by a credential, must be eligible for eviction.
     cache.set_global_proxy(None);
-    cache.insert(None, client.clone());
-    cache.insert(promoted.clone(), client.clone());
-    cache.insert(original, client.clone());
-    cache.insert(first, client);
-    assert!(cache.get(&None).is_some());
-    assert!(cache.get(&promoted).is_none());
+    cache.insert(0, None, client.clone());
+    cache.insert(1, promoted.clone(), client.clone());
+    cache.insert(1, original, client.clone());
+    cache.insert(1, first, client);
+    assert!(cache.get(0, &None).is_some());
+    assert!(cache.get(1, &promoted).is_none());
     assert_eq!(cache.map.len(), 3);
+}
+
+#[test]
+fn client_cache_isolates_accounts_on_the_same_proxy() {
+    let client = Client::builder().no_proxy().build().unwrap();
+    let proxy = Some(ProxyConfig::new("http://127.0.0.1:31001"));
+    let mut cache = ClientCache::new(None, client.clone(), 2);
+    cache.insert(1, proxy.clone(), client.clone());
+    assert!(cache.get(1, &proxy).is_some());
+    assert!(cache.get(2, &proxy).is_none());
+    cache.insert(2, proxy.clone(), client);
+    assert!(cache.get(1, &proxy).is_some());
+    assert!(cache.get(2, &proxy).is_some());
+}
+
+#[tokio::test]
+async fn client_for_reuses_the_same_account_client() {
+    let target = LocalServer::named("target").await;
+    let (provider, _) = setup(&target, None);
+    let credential = KiroCredentials {
+        id: Some(1),
+        auth_method: Some("api_key".into()),
+        kiro_api_key: Some("ksk_offline_proxy_test".into()),
+        ..KiroCredentials::default()
+    };
+    provider.client_for(&credential).unwrap();
+    assert_eq!(provider.client_cache.lock().map.len(), 2);
+    provider.client_for(&credential).unwrap();
+    assert_eq!(provider.client_cache.lock().map.len(), 2);
+    assert!(provider.client_cache.lock().get(credential.id.unwrap(), &None).is_some());
+    model_response(&provider).await;
+    model_response(&provider).await;
+    let keys: Vec<_> = provider.client_cache.lock().map.keys().cloned().collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
 }
 
 #[tokio::test]

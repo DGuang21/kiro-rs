@@ -78,7 +78,7 @@ impl KiroEndpoint for IdeEndpoint {
             .header("amz-sdk-request", ctx.sdk_request_header())
             .header("Authorization", format!("Bearer {}", ctx.token));
 
-        if let Some(token_type) = ctx.credentials.token_type_header() {
+        if let Some(token_type) = ctx.credentials.ide_token_type_header() {
             req = req.header("tokentype", token_type);
         }
         req
@@ -98,7 +98,7 @@ impl KiroEndpoint for IdeEndpoint {
         if let Some(arn) = ctx.credentials.streaming_profile_arn() {
             req = req.header("x-amzn-kiro-profile-arn", arn);
         }
-        if let Some(token_type) = ctx.credentials.token_type_header() {
+        if let Some(token_type) = ctx.credentials.ide_token_type_header() {
             req = req.header("tokentype", token_type);
         }
         req

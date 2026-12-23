@@ -4247,6 +4247,7 @@ mod tests {
             model_name: Some("Claude Opus 5".to_string()),
             description: None,
             token_limits: None,
+            additional_model_request_fields_schema: None,
         }]);
         let ids: Vec<&str> = models.iter().map(|model| model.id.as_str()).collect();
 
@@ -4317,6 +4318,7 @@ mod tests {
                 model_id: "glm-5".to_string(),
                 model_name: None,
                 description: Some("first".to_string()),
+                additional_model_request_fields_schema: None,
                 token_limits: Some(TokenLimits {
                     max_input_tokens: Some(200_000),
                     max_output_tokens: None,
@@ -4326,6 +4328,7 @@ mod tests {
                 model_id: "glm-5".to_string(),
                 model_name: Some("GLM 5".to_string()),
                 description: None,
+                additional_model_request_fields_schema: None,
                 token_limits: Some(TokenLimits {
                     max_input_tokens: Some(1_000_000),
                     max_output_tokens: Some(32_000),
@@ -4356,6 +4359,7 @@ mod tests {
                 model_id: "gpt-next".to_string(),
                 model_name: Some("Upstream GPT".to_string()),
                 description: None,
+                additional_model_request_fields_schema: None,
                 token_limits: Some(TokenLimits {
                     max_input_tokens: Some(300_000),
                     max_output_tokens: Some(64_000),

@@ -43,6 +43,10 @@ pub struct UpstreamModel {
     /// Token 限额信息（可能不存在）
     #[serde(default)]
     pub token_limits: Option<TokenLimits>,
+
+    /// 当前账号和模型支持的附加请求字段 Schema。
+    #[serde(default)]
+    pub additional_model_request_fields_schema: Option<serde_json::Value>,
 }
 
 /// 模型 Token 限额
@@ -73,6 +77,15 @@ mod tests {
                     "tokenLimits": {
                         "maxInputTokens": 200000,
                         "maxOutputTokens": 64000
+                    },
+                    "additionalModelRequestFieldsSchema": {
+                        "properties": {
+                            "output_config": {
+                                "properties": {
+                                    "effort": {"enum": ["low", "high"], "default": "high"}
+                                }
+                            }
+                        }
                     }
                 },
                 {
@@ -100,6 +113,10 @@ mod tests {
         assert_eq!(
             first.token_limits.as_ref().unwrap().max_output_tokens,
             Some(64000)
+        );
+        assert_eq!(
+            first.additional_model_request_fields_schema.as_ref().unwrap().pointer("/properties/output_config/properties/effort/default").and_then(|value| value.as_str()),
+            Some("high")
         );
 
         // 仅 modelId 的最小对象：其余字段缺省为 None

@@ -958,6 +958,18 @@ pub(crate) fn resolve_conversation_id(req: &MessagesRequest) -> String {
         .unwrap_or_else(|| derive_conversation_id(req))
 }
 
+fn resolve_root_conversation_id(req: &MessagesRequest) -> Option<String> {
+    let user_id = req.metadata.as_ref()?.user_id.as_deref()?;
+    let value = serde_json::from_str::<serde_json::Value>(user_id).ok()?;
+    value
+        .get("root_conversation_id")
+        .or_else(|| value.get("rootConversationId"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// 由 conversationId 确定性派生 agentContinuationId（UUID v5，命名空间固定）。
 /// 同一会话在进程重启、多副本之间都得到同一个值。
 fn derive_agent_continuation_id(conversation_id: &str) -> String {
@@ -1326,12 +1338,15 @@ fn convert_request_with_history_options(
     let current_message = CurrentMessage::new(user_input);
 
     // 13. 构建 ConversationState
-    let conversation_state = ConversationState::new(conversation_id)
+    let mut conversation_state = ConversationState::new(conversation_id)
         .with_agent_continuation_id(agent_continuation_id)
         .with_agent_task_type("vibe")
         .with_chat_trigger_type(chat_trigger_type)
         .with_current_message(current_message)
         .with_history(history);
+    if let Some(root_id) = resolve_root_conversation_id(req) {
+        conversation_state = conversation_state.with_root_conversation_id(root_id);
+    }
 
     if !tool_name_map.is_empty() {
         tracing::info!(

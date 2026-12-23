@@ -262,6 +262,7 @@ fn order_v2_json(json: &mut serde_json::Value) {
             state,
             &[
                 "conversationId",
+                "rootConversationId",
                 "history",
                 "currentMessage",
                 "chatTriggerType",
