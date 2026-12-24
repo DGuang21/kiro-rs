@@ -11,6 +11,7 @@ FROM rust:1.92-alpine AS builder
 
 RUN apk add --no-cache build-base perl make cmake clang clang-libs clang21-libclang linux-headers
 ENV LIBCLANG_PATH=/usr/lib/llvm21/lib
+ENV RUSTFLAGS=-Ctarget-feature=-crt-static
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
