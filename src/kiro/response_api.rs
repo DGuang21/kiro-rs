@@ -289,12 +289,22 @@ pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<S
             metadata.insert("kiro:agent_task_type".into(), Value::String(mode.into()));
         }
     }
+    let conversation_id = state.get("conversationId").and_then(Value::as_str);
     for (source, target) in [
         ("conversationId", "kiro:conversation_id"),
         ("rootConversationId", "kiro:root_conversation_id"),
         ("agentContinuationId", "kiro:agent_continuation_id"),
     ] {
-        if let Some(id) = state.get(source).and_then(Value::as_str) {
+        let id = if source == "agentContinuationId" && !ctx.invocation_id.is_empty() {
+            Some(ctx.invocation_id)
+        } else {
+            state.get(source).and_then(Value::as_str).or_else(|| {
+                (source == "rootConversationId")
+                    .then_some(conversation_id)
+                    .flatten()
+            })
+        };
+        if let Some(id) = id {
             metadata.insert(target.into(), Value::String(id.into()));
         }
     }
@@ -330,7 +340,9 @@ pub fn decorate_request(
             ),
         )
         .header("x-amzn-kiro-fallback", "0;max=0")
-        .header("content-length", ctx.body_len);
+        .header("content-length", ctx.body_len)
+        .header("host", ctx.runtime_host())
+        .header("connection", "close");
     if let Some(token_type) = ctx.credentials.ide_token_type_header() {
         request = request.header("TokenType", token_type);
     }
@@ -851,6 +863,12 @@ mod tests {
         assert_eq!(value["metadata"]["kiro:root_conversation_id"], "root-1");
         assert_eq!(value["metadata"]["kiro:agent_mode"], "default-v2");
         assert_eq!(value["metadata"]["kiro:mode_identifier"], "default-v2");
+        assert_eq!(value["metadata"]["kiro:agent_continuation_id"], "invocation");
+        let mut without_root: Value = serde_json::from_str(&body).unwrap();
+        without_root["conversationState"].as_object_mut().unwrap().remove("rootConversationId");
+        let converted_without_root = convert_request(&without_root.to_string(), &ctx).unwrap();
+        let without_root_value: Value = serde_json::from_str(&converted_without_root).unwrap();
+        assert_eq!(without_root_value["metadata"]["kiro:root_conversation_id"], "conversation-1");
         assert_eq!(value["tools"][0]["parameters"]["type"], "object");
         let input = value["input"].as_array().unwrap();
         assert!(input.iter().any(|item| item["type"] == "function_call"));
@@ -887,6 +905,8 @@ mod tests {
         assert_eq!(request.headers()["x-amzn-codewhisperer-optout"], "false");
         assert_eq!(request.headers()["x-amzn-kiro-attempt"], "1;max=3");
         assert_eq!(request.headers()["x-amzn-kiro-fallback"], "0;max=0");
+        assert_eq!(request.headers()["connection"], "close");
+        assert_eq!(request.headers()["host"], "runtime.us-east-1.kiro.dev");
         assert!(!request.headers().contains_key("x-kiro-attempt"));
         let user_agent = request.headers()["user-agent"].to_str().unwrap();
         assert!(user_agent.starts_with("KiroIDE "));
