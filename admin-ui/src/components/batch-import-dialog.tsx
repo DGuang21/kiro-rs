@@ -467,7 +467,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
                 onCheckedChange={(checked) => setSplitEndpoints(checked === true)}
                 disabled={importing}
               />
-              导入时自动按 CLI / IDE 交替分流（AB 测试）
+              导入时随机分配 CLI / IDE（AB 测试）
             </label>
           </div>
 

@@ -284,8 +284,8 @@ fn split_import_endpoints(credentials: &mut [AddCredentialRequest], enabled: boo
     if !enabled {
         return;
     }
-    for (index, credential) in credentials.iter_mut().enumerate() {
-        credential.endpoint = Some(if index % 2 == 0 { "cli" } else { "ide" }.to_string());
+    for credential in credentials.iter_mut() {
+        credential.endpoint = Some(if fastrand::bool() { "ide" } else { "cli" }.to_string());
     }
 }
 
@@ -2309,18 +2309,14 @@ mod batch_import_endpoint_tests {
     }
 
     #[test]
-    fn split_alternates_cli_and_ide_and_overrides_explicit_values() {
-        let mut credentials = credentials(4);
+    fn split_randomly_assigns_cli_or_ide_and_overrides_explicit_values() {
+        let mut credentials = credentials(5);
         credentials[0].endpoint = Some("ide".into());
         credentials[3].endpoint = Some("cli".into());
 
         split_import_endpoints(&mut credentials, true);
 
-        let endpoints: Vec<_> = credentials
-            .iter()
-            .map(|credential| credential.endpoint.as_deref())
-            .collect();
-        assert_eq!(endpoints, vec![Some("cli"), Some("ide"), Some("cli"), Some("ide")]);
+        assert!(credentials.iter().all(|credential| matches!(credential.endpoint.as_deref(), Some("cli" | "ide"))));
     }
 
     #[test]

@@ -258,7 +258,7 @@ export interface BatchImportCredentialsRequest {
   concurrency?: number
   /** 是否验活。true（缺省）：add 后取余额校验 + 失败回滚；false：仅 add 落库（直接导入） */
   verify?: boolean
-  /** 是否在本批次内按输入顺序交替分配 CLI / IDE 端点 */
+  /** 是否在本批次内独立随机分配 CLI / IDE 端点 */
   splitEndpoints?: boolean
 }
 
