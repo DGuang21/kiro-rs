@@ -120,7 +120,7 @@ pub struct RequestContext<'a> {
     pub attempt: usize,
     /// 当前凭据的重试预算，用于 SDK 兼容请求头。
     pub max_attempts: usize,
-    /// 是否存在 system 引导对之前的真实历史回合。
+    /// history 是否非空，包括官方同样发送的 system 引导对。
     pub has_conversation_history: bool,
 }
 
@@ -136,15 +136,11 @@ impl RequestContext<'_> {
             .then_some(())
             .and_then(|_| i64::try_from(self.config.upstream_read_timeout_secs).ok())
             .and_then(|seconds| {
-                chrono::Utc::now()
-                    .checked_add_signed(chrono::Duration::seconds(seconds))
+                chrono::Utc::now().checked_add_signed(chrono::Duration::seconds(seconds))
             })
             .map(|time| format!("ttl={}; ", time.format("%Y%m%dT%H%M%SZ")))
             .unwrap_or_default();
-        format!(
-            "{}attempt={}; max={}",
-            ttl, self.attempt, self.max_attempts
-        )
+        format!("{}attempt={}; max={}", ttl, self.attempt, self.max_attempts)
     }
 }
 
@@ -616,10 +612,8 @@ mod tests {
                         mcp.headers()["x-amz-target"],
                         "AmazonCodeWhispererStreamingService.InvokeMCP"
                     );
-                    let transformed = endpoint.transform_mcp_body(
-                        r#"{"jsonrpc":"2.0","method":"tools/call"}"#,
-                        &ctx,
-                    );
+                    let transformed = endpoint
+                        .transform_mcp_body(r#"{"jsonrpc":"2.0","method":"tools/call"}"#, &ctx);
                     let value: serde_json::Value = serde_json::from_str(&transformed).unwrap();
                     assert_eq!(value["profileArn"].as_str(), *expected);
                     assert_eq!(value["jsonrpc"], "2.0");
@@ -630,7 +624,7 @@ mod tests {
 
     #[test]
     fn test_default_monthly_request_limit_detects_reason() {
-        let body = r#"{"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"#;
+        let body = r#"{"__type":"com.amazon.kiro.runtimeservice#ServiceQuotaExceededException","message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}"#;
         assert!(default_is_monthly_request_limit(body));
     }
 
@@ -642,7 +636,7 @@ mod tests {
 
     #[test]
     fn test_default_monthly_request_limit_false() {
-        let body = r#"{"message":"nope","reason":"DAILY_REQUEST_COUNT"}"#;
+        let body = r#"{"__type":"com.amazon.kiro.runtimeservice#ServiceQuotaExceededException","message":"nope","reason":"DAILY_REQUEST_COUNT"}"#;
         assert!(!default_is_monthly_request_limit(body));
     }
 

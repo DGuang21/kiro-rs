@@ -293,9 +293,13 @@ pub struct Config {
     #[serde(default = "default_account_rpm_limit_enabled")]
     pub account_rpm_limit_enabled: bool,
 
-    /// 单账号每分钟请求次数上限（默认 60）。仅在 `account_rpm_limit_enabled` 为 true 时生效。
+    /// 单账号每分钟请求次数上限（默认 25）。仅在 `account_rpm_limit_enabled` 为 true 时生效。
     #[serde(default = "default_account_rpm_limit")]
     pub account_rpm_limit: u32,
+
+    /// 单账号同时在途请求上限（默认 2），达到后该凭据暂时不参与调度。
+    #[serde(default = "default_account_max_concurrency")]
+    pub account_max_concurrency: u32,
 
     /// 是否识别账号封禁响应并立即禁用凭据（默认 true）。
     ///
@@ -398,6 +402,7 @@ pub struct Config {
     pub tool_compatibility_mode: ToolCompatibilityMode,
 
     /// 是否通过原生 reasoningContent 回传历史推理（默认关闭，不影响当前模型思考）。
+    /// Grok 按官方客户端行为始终保留 redacted reasoning，不受此开关控制。
     #[serde(default)]
     pub native_reasoning_history_enabled: bool,
 
@@ -598,7 +603,11 @@ fn default_account_rpm_limit_enabled() -> bool {
 }
 
 fn default_account_rpm_limit() -> u32 {
-    60
+    25
+}
+
+fn default_account_max_concurrency() -> u32 {
+    2
 }
 
 fn default_suspended_detection_enabled() -> bool {
@@ -704,6 +713,7 @@ impl Default for Config {
             model_api_429_retry_enabled: default_model_api_429_retry_enabled(),
             account_rpm_limit_enabled: default_account_rpm_limit_enabled(),
             account_rpm_limit: default_account_rpm_limit(),
+            account_max_concurrency: default_account_max_concurrency(),
             suspended_detection_enabled: default_suspended_detection_enabled(),
             suspended_ban_keywords: Vec::new(),
             self_heal_enabled: default_self_heal_enabled(),
@@ -883,11 +893,21 @@ mod tests {
     #[test]
     fn tool_mode_defaults_to_raw_without_overriding_explicit_compatibility() {
         for config in [Config::default(), serde_json::from_str("{}").unwrap()] {
-            assert_eq!(config.tool_compatibility_mode, super::ToolCompatibilityMode::Raw);
+            assert_eq!(
+                config.tool_compatibility_mode,
+                super::ToolCompatibilityMode::Raw
+            );
         }
-        assert_eq!(super::ToolCompatibilityMode::default(), super::ToolCompatibilityMode::Raw);
-        let explicit: Config = serde_json::from_str(r#"{"toolCompatibilityMode":"claude-code"}"#).unwrap();
-        assert_eq!(explicit.tool_compatibility_mode, super::ToolCompatibilityMode::ClaudeCode);
+        assert_eq!(
+            super::ToolCompatibilityMode::default(),
+            super::ToolCompatibilityMode::Raw
+        );
+        let explicit: Config =
+            serde_json::from_str(r#"{"toolCompatibilityMode":"claude-code"}"#).unwrap();
+        assert_eq!(
+            explicit.tool_compatibility_mode,
+            super::ToolCompatibilityMode::ClaudeCode
+        );
     }
 
     #[test]
@@ -1113,11 +1133,12 @@ mod tests {
     fn account_rpm_limit_defaults_for_existing_configs() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert!(!config.account_rpm_limit_enabled);
-        assert_eq!(config.account_rpm_limit, 60);
+        assert_eq!(config.account_rpm_limit, 25);
 
         let default = Config::default();
         assert!(!default.account_rpm_limit_enabled);
-        assert_eq!(default.account_rpm_limit, 60);
+        assert_eq!(default.account_rpm_limit, 25);
+        assert_eq!(default.account_max_concurrency, 2);
     }
 
     #[test]

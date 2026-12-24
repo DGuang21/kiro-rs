@@ -297,7 +297,8 @@ async fn refresh_idc_token(
     // 优先级：凭据.auth_region > 凭据.region > config.auth_region > config.region
     let region = credentials.effective_auth_region(config);
     let refresh_url = format!("https://oidc.{}.amazonaws.com/token", region);
-    let x_amz_user_agent = crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, "ssooidc", "1.100.0");
+    let x_amz_user_agent =
+        crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, "ssooidc", "1.100.0");
     let user_agent = crate::kiro::endpoint::cli::cli_user_agent(config, "ssooidc", "1.100.0");
 
     let client = build_client(proxy, 60, config.tls_backend)?;
@@ -703,8 +704,7 @@ async fn get_usage_limits_request(
         let rate_limit_error = (status.as_u16() == 429)
             .then(|| UpstreamRateLimitError::from_headers(response.headers()));
         if status.is_success() {
-            let data: UsageLimitsResponse =
-                response.json().await.map_err(|e| (false, e.into()))?;
+            let data: UsageLimitsResponse = response.json().await.map_err(|e| (false, e.into()))?;
             return Ok(data);
         }
 
@@ -751,7 +751,10 @@ async fn get_usage_limits_request(
             500..=599 => "服务器错误，AWS 服务暂时不可用",
             _ => "获取使用额度失败",
         };
-        return Err((false, anyhow::anyhow!("{}: {} {}", error_msg, status, body_text)));
+        return Err((
+            false,
+            anyhow::anyhow!("{}: {} {}", error_msg, status, body_text),
+        ));
     }
 
     // 所有候选端点均失败（理论上循环内已 return / bail，此处为兜底）
@@ -793,8 +796,8 @@ pub(crate) async fn probe_api_key_region(
     .send()
     .await?;
     let status = response.status();
-    let rate_limit_error = (status.as_u16() == 429)
-        .then(|| UpstreamRateLimitError::from_headers(response.headers()));
+    let rate_limit_error =
+        (status.as_u16() == 429).then(|| UpstreamRateLimitError::from_headers(response.headers()));
     let body = response.text().await?;
     if let Some(error) = rate_limit_error {
         return Err(error.into());
@@ -808,7 +811,12 @@ fn parse_usage_region_probe(status: u16, body: &str, api_region: &str) -> anyhow
         return Ok(true);
     }
     if is_unsupported_kiro_version(status, body) {
-        bail!("区域 {} 探测失败，Kiro CLI 版本不被上游支持: {} {}", api_region, status, body);
+        bail!(
+            "区域 {} 探测失败，Kiro CLI 版本不被上游支持: {} {}",
+            api_region,
+            status,
+            body
+        );
     }
     if matches!(status, 401 | 403) {
         return Ok(false);
@@ -1532,6 +1540,7 @@ pub struct MultiTokenManager {
     account_rpm_limit_enabled: AtomicBool,
     /// 单账号每分钟请求次数上限（运行时可修改）
     account_rpm_limit: AtomicU32,
+    account_max_concurrency: AtomicU32,
     /// 是否识别封禁文案并立即禁用（运行时可修改）
     suspended_detection_enabled: AtomicBool,
     /// 自定义封禁文案关键词（运行时可修改，大小写不敏感匹配）
@@ -1700,10 +1709,13 @@ impl MultiTokenManager {
             .map(super::credential_dedup::reserved_id)
             .transpose()?
             .unwrap_or(0);
-        let cost_reserved_id = credentials_path.as_deref().map(|path| {
-            let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            crate::admin::costs::CostStore::reserved_credential_id(&dir.join("costs.db"))
-        }).transpose();
+        let cost_reserved_id = credentials_path
+            .as_deref()
+            .map(|path| {
+                let dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+                crate::admin::costs::CostStore::reserved_credential_id(&dir.join("costs.db"))
+            })
+            .transpose();
         let credential_id_allocation_blocked = cost_reserved_id.is_err();
         let cost_reserved_id = match cost_reserved_id {
             Ok(id) => id.unwrap_or(0),
@@ -1712,8 +1724,11 @@ impl MultiTokenManager {
                 0
             }
         };
-        let mut next_id = max_existing_id.max(reserved_id).max(cost_reserved_id)
-            .checked_add(1).ok_or_else(|| anyhow::anyhow!("凭据 ID 已耗尽"))?;
+        let mut next_id = max_existing_id
+            .max(reserved_id)
+            .max(cost_reserved_id)
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("凭据 ID 已耗尽"))?;
         let mut has_new_ids = false;
         let mut has_new_machine_ids = false;
         let config_ref = &config;
@@ -1726,7 +1741,9 @@ impl MultiTokenManager {
                     tracing::error!("成本库异常：暂不加载没有编号的凭据，避免复用历史编号");
                     unassigned_credentials.push(credential.clone());
                     false
-                } else { true }
+                } else {
+                    true
+                }
             })
             .map(|mut cred| {
                 cred.canonicalize_auth_method();
@@ -1863,6 +1880,7 @@ impl MultiTokenManager {
         let model_api_429_retry_enabled = config.model_api_429_retry_enabled;
         let rpm_limit_enabled = config.account_rpm_limit_enabled;
         let rpm_limit = config.account_rpm_limit;
+        let account_max_concurrency = config.account_max_concurrency;
         let suspended_detection_enabled = config.suspended_detection_enabled;
         let suspended_ban_keywords = normalize_ban_keywords(config.suspended_ban_keywords.clone());
         let self_heal_enabled = config.self_heal_enabled;
@@ -1902,6 +1920,7 @@ impl MultiTokenManager {
             model_api_429_retry_enabled: AtomicBool::new(model_api_429_retry_enabled),
             account_rpm_limit_enabled: AtomicBool::new(rpm_limit_enabled),
             account_rpm_limit: AtomicU32::new(rpm_limit),
+            account_max_concurrency: AtomicU32::new(account_max_concurrency),
             suspended_detection_enabled: AtomicBool::new(suspended_detection_enabled),
             suspended_ban_keywords: RwLock::new(suspended_ban_keywords),
             self_heal_enabled: AtomicBool::new(self_heal_enabled),
@@ -2267,7 +2286,8 @@ impl MultiTokenManager {
             .collect()
     }
 
-    /// 返回当前客户端分组可访问凭据的动态模型并集原始项。
+    /// 返回当前客户端分组的模型。已有缓存直接取并集；冷启动只按需查询一个可用凭据，
+    /// 不在启动、批量导入或模型列表请求中刷新全部账号。
     pub async fn discover_models_for_group(
         &self,
         group: Option<&str>,
@@ -2277,73 +2297,27 @@ impl MultiTokenManager {
             return Err(ModelDiscoveryError::NoAvailableCredentials);
         }
 
-        let results = futures::future::join_all(
+        let cached: Vec<UpstreamModel> = {
+            let cache = self.model_cache.lock();
             ids.iter()
-                .copied()
-                .map(|id| async move { (id, self.cached_or_refresh_models_for(id).await) }),
-        )
-        .await;
-
-        let mut models = Vec::new();
-        let mut successful_credentials = 0usize;
-        for (id, result) in results {
-            match result {
-                Ok(response) => {
-                    successful_credentials += 1;
-                    models.extend(response.models);
-                }
-                Err(error) => {
-                    tracing::warn!("凭据 #{} 首次加载模型列表失败: {}", id, error);
-                }
-            }
+                .filter_map(|id| cache.get(id))
+                .flat_map(|entry| entry.response.models.clone())
+                .collect()
+        };
+        if !cached.is_empty() {
+            return Ok(cached);
         }
 
-        if successful_credentials == 0 {
-            Err(ModelDiscoveryError::ColdStartFailed {
-                credential_count: ids.len(),
+        let id = ids[0];
+        self.cached_or_refresh_models_for(id)
+            .await
+            .map(|response| response.models)
+            .map_err(|error| {
+                tracing::warn!("凭据 #{} 首次加载模型列表失败: {}", id, error);
+                ModelDiscoveryError::ColdStartFailed {
+                    credential_count: 1,
+                }
             })
-        } else {
-            Ok(models)
-        }
-    }
-
-    /// 服务启动后异步预热所有当前启用凭据的模型缓存。
-    pub fn start_model_cache_warmer(self: &Arc<Self>) {
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            match manager.discover_models_for_group(None).await {
-                Ok(models) => {
-                    tracing::info!("模型缓存预热完成，共加载 {} 个模型条目", models.len())
-                }
-                Err(ModelDiscoveryError::NoAvailableCredentials) => {
-                    tracing::debug!("没有可用于模型缓存预热的凭据")
-                }
-                Err(error) => tracing::warn!("模型缓存预热失败: {}", error),
-            }
-        });
-    }
-
-    /// 在后台拉取单个凭据的模型列表写入缓存，不阻塞调用方。
-    ///
-    /// 业务请求不会写模型缓存，运行时新增的凭据若不主动拉取会一直是 Unknown：
-    /// 它其实不支持的模型也不会被标记为 Unsupported，选号时照样会分到这些
-    /// 模型的请求并返回 400。拉取失败时保持 Unknown，与改动前行为一致。
-    fn warm_model_cache_for(self: &Arc<Self>, id: u64) {
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            match manager.refresh_model_cache_for(id, false).await {
-                Ok(response) => tracing::info!(
-                    credential_id = id,
-                    models = response.models.len(),
-                    "新增凭据模型缓存预热完成"
-                ),
-                Err(error) => tracing::warn!(
-                    credential_id = id,
-                    error = %error,
-                    "新增凭据模型缓存预热失败，暂按 Unknown 参与调度"
-                ),
-            }
-        });
     }
 
     /// 获取指定分组的凭据总数（group=None 时返回全部凭据数）
@@ -2380,6 +2354,9 @@ impl MultiTokenManager {
                 .map(|until| until > now)
                 .unwrap_or(false)
             && !self.rpm_exceeded(entry, now)
+            && (self.account_max_concurrency.load(Ordering::Relaxed) == 0
+                || entry.in_flight.load(Ordering::Relaxed)
+                    < self.account_max_concurrency.load(Ordering::Relaxed))
             && group_matches(&entry.credentials.groups, group)
             && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
     }
@@ -3158,7 +3135,10 @@ impl MultiTokenManager {
         };
 
         // 序列化为 pretty JSON
-        let persisted: Vec<_> = credentials.iter().chain(self.unassigned_credentials.iter()).collect();
+        let persisted: Vec<_> = credentials
+            .iter()
+            .chain(self.unassigned_credentials.iter())
+            .collect();
         let json = serde_json::to_string_pretty(&persisted).context("序列化凭据失败")?;
 
         // 原子落盘：先写临时文件再 rename（同目录 rename 原子），避免崩溃 / 并发导致半截文件。
@@ -3788,7 +3768,7 @@ impl MultiTokenManager {
 
     /// 报告指定凭据额度已用尽
     ///
-    /// 用于处理 402 Payment Required 且 reason 为 `MONTHLY_REQUEST_COUNT` 的场景：
+    /// 用于处理上游以 400/402 返回 `MONTHLY_REQUEST_COUNT` 或超额额度耗尽的场景：
     /// - 立即禁用该凭据（不等待连续失败阈值）
     /// - 切换到下一个可用凭据继续重试
     /// - 返回是否还有可用凭据
@@ -5017,7 +4997,10 @@ impl MultiTokenManager {
     /// # 返回
     /// - `Ok(u64)` - 新凭据 ID
     /// - `Err(_)` - 验证失败或添加失败
-    pub async fn add_credential(self: &Arc<Self>, new_cred: KiroCredentials) -> anyhow::Result<u64> {
+    pub async fn add_credential(
+        self: &Arc<Self>,
+        new_cred: KiroCredentials,
+    ) -> anyhow::Result<u64> {
         self.ensure_credential_id_allocation()?;
         // 1. 基本验证
         if new_cred.is_api_key_credential() {
@@ -5125,7 +5108,10 @@ impl MultiTokenManager {
         validated_cred.auth_region = new_cred.auth_region;
         validated_cred.api_region = new_cred.api_region;
         validated_cred.machine_id = new_cred.machine_id.or_else(|| {
-            Some(machine_id::generate_from_credentials(&validated_cred, &self.config))
+            Some(machine_id::generate_from_credentials(
+                &validated_cred,
+                &self.config,
+            ))
         });
         validated_cred.email = new_cred.email;
         validated_cred.proxy_url = new_cred.proxy_url;
@@ -5198,10 +5184,6 @@ impl MultiTokenManager {
         // 6. 升级为多凭据格式（确保后续 token rotation 能写盘）并持久化
         self.is_multiple_format.store(true, Ordering::Relaxed);
         self.persist_credentials()?;
-
-        // 7. 后台拉取模型列表：入库后它已参与调度，缓存越早就绪，越早避开它
-        //    不支持的模型。所有添加路径都经过这里，不必在各调用方重复触发。
-        self.warm_model_cache_for(new_id);
 
         tracing::info!("成功添加凭据 #{}", new_id);
         Ok(new_id)
@@ -5777,7 +5759,8 @@ impl MultiTokenManager {
 
     /// 获取账号级 429 命中计数的滑动窗口秒数（Admin API）
     pub fn get_account_throttle_hit_window_secs(&self) -> u64 {
-        self.account_throttle_hit_window_secs.load(Ordering::Relaxed)
+        self.account_throttle_hit_window_secs
+            .load(Ordering::Relaxed)
     }
 
     /// 设置账号级 429 限流配置（Admin API）
@@ -5969,11 +5952,12 @@ impl MultiTokenManager {
         Ok(())
     }
 
-    /// 获取单账号 RPM 限流配置（Admin API）。返回：(是否启用, 每分钟上限)。
-    pub fn get_account_rpm_limit_config(&self) -> (bool, u32) {
+    /// 获取单账号 RPM 与在途并发配置（Admin API）。返回：(是否启用, RPM, 并发上限)。
+    pub fn get_account_rpm_limit_config(&self) -> (bool, u32, u32) {
         (
             self.account_rpm_limit_enabled.load(Ordering::Relaxed),
             self.account_rpm_limit.load(Ordering::Relaxed),
+            self.account_max_concurrency.load(Ordering::Relaxed),
         )
     }
 
@@ -5985,6 +5969,7 @@ impl MultiTokenManager {
         &self,
         enabled: Option<bool>,
         limit: Option<u32>,
+        max_concurrency: Option<u32>,
     ) -> anyhow::Result<()> {
         if let Some(value) = limit {
             // 限定合理范围：1..=100000。0 会被视为"不限"，故不接受，避免与关闭开关语义混淆。
@@ -5992,26 +5977,41 @@ impl MultiTokenManager {
                 anyhow::bail!("RPM 上限必须在 1..=100000 内: {}", value);
             }
         }
+        if let Some(value) = max_concurrency
+            && !(1..=1000).contains(&value)
+        {
+            anyhow::bail!("单账号并发上限必须在 1..=1000 内: {}", value);
+        }
 
         let _update_guard = self.runtime_config_update_lock.lock();
 
-        let (prev_enabled, prev_limit) = self.get_account_rpm_limit_config();
+        let (prev_enabled, prev_limit, prev_max_concurrency) = self.get_account_rpm_limit_config();
         let new_enabled = enabled.unwrap_or(prev_enabled);
         let new_limit = limit.unwrap_or(prev_limit);
+        let new_max_concurrency = max_concurrency.unwrap_or(prev_max_concurrency);
 
-        if new_enabled == prev_enabled && new_limit == prev_limit {
+        if new_enabled == prev_enabled
+            && new_limit == prev_limit
+            && new_max_concurrency == prev_max_concurrency
+        {
             return Ok(());
         }
 
         self.account_rpm_limit_enabled
             .store(new_enabled, Ordering::Relaxed);
         self.account_rpm_limit.store(new_limit, Ordering::Relaxed);
+        self.account_max_concurrency
+            .store(new_max_concurrency, Ordering::Relaxed);
 
-        if let Err(err) = self.persist_account_rpm_limit_config(new_enabled, new_limit) {
+        if let Err(err) =
+            self.persist_account_rpm_limit_config(new_enabled, new_limit, new_max_concurrency)
+        {
             // 回滚内存值
             self.account_rpm_limit_enabled
                 .store(prev_enabled, Ordering::Relaxed);
             self.account_rpm_limit.store(prev_limit, Ordering::Relaxed);
+            self.account_max_concurrency
+                .store(prev_max_concurrency, Ordering::Relaxed);
             return Err(err);
         }
 
@@ -6023,17 +6023,24 @@ impl MultiTokenManager {
         }
 
         tracing::info!(
-            "单账号 RPM 限流配置已更新: enabled={}, limit={}",
+            "单账号限流配置已更新: enabled={}, rpm={}, max_concurrency={}",
             new_enabled,
-            new_limit
+            new_limit,
+            new_max_concurrency
         );
         Ok(())
     }
 
-    fn persist_account_rpm_limit_config(&self, enabled: bool, limit: u32) -> anyhow::Result<()> {
+    fn persist_account_rpm_limit_config(
+        &self,
+        enabled: bool,
+        limit: u32,
+        max_concurrency: u32,
+    ) -> anyhow::Result<()> {
         self.update_config_file(move |config| {
             config.account_rpm_limit_enabled = enabled;
             config.account_rpm_limit = limit;
+            config.account_max_concurrency = max_concurrency;
         })
     }
 
@@ -6372,11 +6379,20 @@ mod tests {
         )
         .unwrap();
         let window = StdDuration::from_secs(60);
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (2, false));
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (2, false)
+        );
         assert_eq!(manager.record_account_throttle_hit(1, window, 3), (3, true));
         // 达到阈值后计数清零，冷却结束重新开始
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
     }
 
     #[test]
@@ -6407,8 +6423,14 @@ mod tests {
         .unwrap();
         // 零长窗口：第二次命中必然已过期，计数值回到 1
         let window = StdDuration::ZERO;
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
     }
 
     #[test]
@@ -6422,9 +6444,15 @@ mod tests {
         )
         .unwrap();
         let window = StdDuration::from_secs(60);
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
         manager.report_success_for_request(1, None);
-        assert_eq!(manager.record_account_throttle_hit(1, window, 3), (1, false));
+        assert_eq!(
+            manager.record_account_throttle_hit(1, window, 3),
+            (1, false)
+        );
     }
 
     #[test]
@@ -7478,7 +7506,11 @@ mod tests {
             refresh_token: Some("rt-test".repeat(8)),
             ..KiroCredentials::default()
         };
-        std::fs::write(&path, serde_json::to_string_pretty(&vec![cred.clone()]).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&vec![cred.clone()]).unwrap(),
+        )
+        .unwrap();
 
         let recorded_at = {
             let manager = MultiTokenManager::new(
@@ -7519,7 +7551,10 @@ mod tests {
         assert!(restarted.mark_quota_exceeded_refresh_token_invalid(1));
         let entry = &restarted.snapshot().entries[0];
         assert!(entry.disabled);
-        assert_eq!(entry.disabled_reason.as_deref(), Some("InvalidRefreshToken"));
+        assert_eq!(
+            entry.disabled_reason.as_deref(),
+            Some("InvalidRefreshToken")
+        );
         assert_eq!(entry.quota_exceeded_at, None);
         let after_invalid: Vec<KiroCredentials> =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -8639,7 +8674,10 @@ mod tests {
             assert_eq!(request.method(), reqwest::Method::POST);
             assert_eq!(request.url().as_str(), url);
             assert_eq!(request.headers()["x-amz-target"], target);
-            assert_eq!(request.headers()["content-type"], "application/x-amz-json-1.0");
+            assert_eq!(
+                request.headers()["content-type"],
+                "application/x-amz-json-1.0"
+            );
             assert_eq!(request.headers()["x-amzn-codewhisperer-optout"], "false");
             assert_eq!(request.headers()["tokentype"], "API_KEY");
             assert_eq!(request.headers()["amz-sdk-request"], "attempt=1; max=3");
@@ -9234,113 +9272,18 @@ mod tests {
         })
     }
 
-    /// 轮询等待条件成立（后台 task 需要若干次调度才能跑完）。
-    async fn wait_until(mut cond: impl FnMut() -> bool) {
-        tokio::time::timeout(StdDuration::from_secs(2), async {
-            while !cond() {
-                tokio::time::sleep(StdDuration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("等待后台模型缓存预热超时");
-    }
-
-    /// 新增凭据后立即在后台拉取模型列表：它不支持的模型被标为 Unsupported，
-    /// 之后这些模型的请求不会再分给它；支持的模型照常分配。
+    /// 新增及批量导入只落库，不自动拉取模型；Unknown 凭据仍可参与调度。
     #[tokio::test]
-    async fn add_credential_warms_model_cache_and_excludes_unsupported_models() {
-        let manager = Arc::new(balanced_manager(vec![
-            grouped_cred("a", &[]),
-            grouped_cred("b", &[]),
-        ]));
-        seed_model_cache(&manager, 1, &["deepseek-3.2", "glm-5"]);
-        seed_model_cache(&manager, 2, &["deepseek-3.2", "glm-5"]);
+    async fn add_credential_does_not_prefetch_models() {
+        let manager = Arc::new(balanced_manager(vec![]));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
             Ok::<_, anyhow::Error>(model_response(&["glm-5"]))
         }));
 
         let new_id = manager.add_credential(api_key_cred("ksk_c")).await.unwrap();
-        wait_until(|| manager.cached_model_response(new_id, false).is_some()).await;
-
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "新增凭据应触发且只触发一次拉取"
-        );
-        assert_eq!(
-            manager.cached_model_support(new_id, Some("deepseek-3.2")),
-            CachedModelSupport::Unsupported
-        );
-        for _ in 0..200 {
-            let id = manager
-                .select_next_credential(Some("deepseek-3.2"), None)
-                .unwrap()
-                .0;
-            assert_ne!(id, new_id, "不支持 deepseek 的新凭据不应分到 deepseek 请求");
-        }
-        let picked_for_glm = (0..200).any(|_| {
-            manager
-                .select_next_credential(Some("glm-5"), None)
-                .unwrap()
-                .0
-                == new_id
-        });
-        assert!(picked_for_glm, "新凭据支持的模型应照常分到请求");
-    }
-
-    /// 预热在后台进行：上游拉取未返回时 add_credential 已经返回，凭据已可调度。
-    #[tokio::test]
-    async fn add_credential_does_not_wait_for_model_cache_warmup() {
-        let manager = Arc::new(balanced_manager(vec![]));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let gate = release.clone();
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        manager.set_test_models_fetcher(test_fetcher(calls.clone(), move |_| {
-            let gate = gate.clone();
-            async move {
-                gate.notified().await;
-                Ok::<_, anyhow::Error>(model_response(&["glm-5"]))
-            }
-        }));
-
-        let new_id = tokio::time::timeout(
-            StdDuration::from_secs(1),
-            manager.add_credential(api_key_cred("ksk_slow")),
-        )
-        .await
-        .expect("add_credential 不应等待模型列表拉取")
-        .unwrap();
-        assert!(manager.cached_model_response(new_id, false).is_none());
-        assert_eq!(
-            manager
-                .select_next_credential(Some("glm-5"), None)
-                .map(|(id, _)| id),
-            Some(new_id),
-            "预热完成前按 Unknown 参与调度"
-        );
-
-        release.notify_one();
-        wait_until(|| manager.cached_model_response(new_id, false).is_some()).await;
-    }
-
-    /// 预热失败不影响添加，缓存保持为空，凭据按 Unknown 继续参与调度（与改动前一致）。
-    #[tokio::test]
-    async fn failed_model_cache_warmup_keeps_credential_unknown() {
-        let manager = Arc::new(balanced_manager(vec![]));
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
-            Err::<ListAvailableModelsResponse, _>(anyhow::anyhow!("upstream unavailable"))
-        }));
-
-        let new_id = manager
-            .add_credential(api_key_cred("ksk_fail"))
-            .await
-            .unwrap();
-        wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
-        // 让 refresh 的收尾（若有）跑完
         tokio::time::sleep(StdDuration::from_millis(20)).await;
-
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(manager.cached_model_response(new_id, false).is_none());
         assert_eq!(
             manager.cached_model_support(new_id, Some("glm-5")),
@@ -9351,40 +9294,6 @@ mod tests {
                 .select_next_credential(Some("glm-5"), None)
                 .map(|(id, _)| id),
             Some(new_id)
-        );
-    }
-
-    /// 预热进行中凭据被删除（如批量导入验活失败回滚）：迟到的结果不能写回缓存。
-    #[tokio::test]
-    async fn model_cache_warmup_result_is_dropped_after_credential_deleted() {
-        let manager = Arc::new(balanced_manager(vec![]));
-        let release = Arc::new(tokio::sync::Notify::new());
-        let finished = Arc::new(tokio::sync::Notify::new());
-        let (gate, done) = (release.clone(), finished.clone());
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        manager.set_test_models_fetcher(test_fetcher(calls.clone(), move |_| {
-            let (gate, done) = (gate.clone(), done.clone());
-            async move {
-                gate.notified().await;
-                done.notify_one();
-                Ok::<_, anyhow::Error>(model_response(&["glm-5"]))
-            }
-        }));
-
-        let new_id = manager
-            .add_credential(api_key_cred("ksk_rollback"))
-            .await
-            .unwrap();
-        wait_until(|| calls.load(Ordering::SeqCst) == 1).await;
-        manager.delete_credential(new_id).unwrap();
-
-        release.notify_one();
-        finished.notified().await;
-        tokio::time::sleep(StdDuration::from_millis(20)).await;
-
-        assert!(
-            manager.cached_model_response(new_id, false).is_none(),
-            "已删除凭据的模型列表不应回填缓存"
         );
     }
 
@@ -9664,6 +9573,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_model_discovery_cold_start_queries_only_one_credential() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![
+                grouped_cred("first", &["g1"]),
+                grouped_cred("second", &["g1"]),
+            ],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |id| async move {
+            Ok::<_, anyhow::Error>(model_response(&[if id == 1 {
+                "glm-5"
+            } else {
+                "deepseek-3.2"
+            }]))
+        }));
+
+        let models = manager.discover_models_for_group(Some("g1")).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model_id, "glm-5");
+    }
+
+    #[tokio::test]
     async fn test_model_discovery_keeps_partial_cached_success() {
         let manager = MultiTokenManager::new(
             Config::default(),
@@ -9680,10 +9617,15 @@ mod tests {
         )
         .unwrap();
         seed_model_cache(&manager, 1, &["glm-5"]);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        manager.set_test_models_fetcher(test_fetcher(calls.clone(), |_| async {
+            Ok::<_, anyhow::Error>(model_response(&["deepseek-3.2"]))
+        }));
 
         let models = manager.discover_models_for_group(Some("g1")).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].model_id, "glm-5");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -9819,6 +9761,7 @@ mod tests {
         assert_eq!(ctx.id, 1);
         assert_eq!(route.sticky_outcome, StickyOutcome::MissFirst);
         assert_eq!(route.previous_credential_id, None);
+        drop(ctx);
 
         // 模拟 #1 被禁用时会话落到 #2 并成功 → 绑定到 #2
         manager.set_disabled(1, true).unwrap();
@@ -9833,10 +9776,13 @@ mod tests {
             "尚未 bind 过"
         );
         manager.bind_session("sess-A", 2);
+        drop(ctx);
 
         // #1 恢复：不带会话的请求立刻回切 #1（既有 priority 语义不变）
         manager.set_disabled(1, false).unwrap();
-        assert_eq!(manager.acquire_context(None, None).await.unwrap().id, 1);
+        let no_session = manager.acquire_context(None, None).await.unwrap();
+        assert_eq!(no_session.id, 1);
+        drop(no_session);
 
         // 带会话的请求仍粘在 #2 → hit
         let (ctx, route) = manager
@@ -9846,6 +9792,7 @@ mod tests {
         assert_eq!(ctx.id, 2, "粘性优先于 priority 回切");
         assert_eq!(route.sticky_outcome, StickyOutcome::Hit);
         assert_eq!(route.previous_credential_id, Some(2));
+        drop(ctx);
 
         // 另一个会话不受影响 → miss_first 且按 priority 选 #1
         let (ctx, route) = manager
@@ -9854,6 +9801,7 @@ mod tests {
             .unwrap();
         assert_eq!(ctx.id, 1);
         assert_eq!(route.sticky_outcome, StickyOutcome::MissFirst);
+        drop(ctx);
 
         // 绑定凭据 #2 被禁用 → miss_unavailable，回落到 #1，previous 仍报 #2 供 UI 显示换号
         manager.set_disabled(2, true).unwrap();
@@ -10080,6 +10028,19 @@ mod tests {
             let pick_g2 = manager.select_next_credential(None, Some("g2"));
             assert_eq!(pick_g2.map(|(id, _)| id), Some(3));
         }
+    }
+
+    #[test]
+    fn account_concurrency_limit_excludes_busy_credentials() {
+        let manager = balanced_manager(vec![grouped_cred("a", &[]), grouped_cred("b", &[])]);
+        let _a1 = manager.acquire_context_for_test_guard(1);
+        let _a2 = manager.acquire_context_for_test_guard(1);
+        assert_eq!(manager.select_next_credential(None, None).unwrap().0, 2);
+        let _b1 = manager.acquire_context_for_test_guard(2);
+        let _b2 = manager.acquire_context_for_test_guard(2);
+        assert!(manager.select_next_credential(None, None).is_none());
+        drop((_a1, _a2, _b1, _b2));
+        assert!(manager.select_next_credential(None, None).is_some());
     }
 
     fn balanced_manager(creds: Vec<KiroCredentials>) -> MultiTokenManager {
@@ -10811,7 +10772,10 @@ mod management_transport_tests {
 
     #[test]
     fn management_pagination_bodies_match_cli_field_order() {
-        assert_eq!(available_models_request_body(None, None).to_string(), r#"{"origin":"KIRO_CLI"}"#);
+        assert_eq!(
+            available_models_request_body(None, None).to_string(),
+            r#"{"origin":"KIRO_CLI"}"#
+        );
         assert_eq!(
             available_models_request_body(Some("arn:test"), Some("page-2")).to_string(),
             r#"{"origin":"KIRO_CLI","nextToken":"page-2","profileArn":"arn:test"}"#
@@ -10827,17 +10791,30 @@ mod management_transport_tests {
     fn management_pagination_stops_on_empty_and_rejects_repeated_tokens() {
         let mut seen = HashSet::new();
         assert_eq!(next_page_token(&mut seen, None).unwrap(), None);
-        assert_eq!(next_page_token(&mut seen, Some(String::new())).unwrap(), None);
-        assert_eq!(next_page_token(&mut seen, Some("page-2".into())).unwrap(), Some("page-2".into()));
+        assert_eq!(
+            next_page_token(&mut seen, Some(String::new())).unwrap(),
+            None
+        );
+        assert_eq!(
+            next_page_token(&mut seen, Some("page-2".into())).unwrap(),
+            Some("page-2".into())
+        );
         assert!(next_page_token(&mut seen, Some("page-2".into())).is_err());
-        assert_eq!(next_page_token(&mut seen, Some("page-3".into())).unwrap(), Some("page-3".into()));
+        assert_eq!(
+            next_page_token(&mut seen, Some("page-3".into())).unwrap(),
+            Some("page-3".into())
+        );
     }
 
     #[test]
     fn region_probe_distinguishes_version_rejection_from_wrong_region() {
         let version_error = r#"{"reason":"FEATURE_NOT_SUPPORTED"}"#;
-        assert!(parse_usage_region_probe(403, version_error, "us-east-1")
-            .unwrap_err().to_string().contains("版本"));
+        assert!(
+            parse_usage_region_probe(403, version_error, "us-east-1")
+                .unwrap_err()
+                .to_string()
+                .contains("版本")
+        );
         assert!(!parse_usage_region_probe(403, "not authorized", "eu-central-1").unwrap());
         assert!(!parse_usage_region_probe(401, "invalid token", "us-east-1").unwrap());
         assert!(parse_usage_region_probe(502, "bad gateway", "us-east-1").is_err());

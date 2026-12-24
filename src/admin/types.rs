@@ -765,6 +765,8 @@ pub struct AccountRpmLimitConfigResponse {
     pub enabled: bool,
     /// 每账号每分钟请求次数上限
     pub limit: u32,
+    /// 每账号同时在途请求上限
+    pub max_concurrency: u32,
 }
 
 /// 更新单账号 RPM 限流配置
@@ -777,6 +779,9 @@ pub struct SetAccountRpmLimitConfigRequest {
     /// 每分钟上限；缺省表示不修改，1..=100000
     #[serde(default)]
     pub limit: Option<u32>,
+    /// 同时在途请求上限；缺省表示不修改，1..=1000
+    #[serde(default)]
+    pub max_concurrency: Option<u32>,
 }
 
 /// 月度额度重置后自动恢复配置响应。

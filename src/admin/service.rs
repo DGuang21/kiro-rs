@@ -3514,8 +3514,8 @@ impl AdminService {
 
     /// 获取单账号 RPM 限流配置
     pub fn get_account_rpm_limit_config(&self) -> AccountRpmLimitConfigResponse {
-        let (enabled, limit) = self.token_manager.get_account_rpm_limit_config();
-        AccountRpmLimitConfigResponse { enabled, limit }
+        let (enabled, limit, max_concurrency) = self.token_manager.get_account_rpm_limit_config();
+        AccountRpmLimitConfigResponse { enabled, limit, max_concurrency }
     }
 
     /// 更新单账号 RPM 限流配置
@@ -3523,14 +3523,14 @@ impl AdminService {
         &self,
         req: SetAccountRpmLimitConfigRequest,
     ) -> Result<AccountRpmLimitConfigResponse, AdminServiceError> {
-        if req.enabled.is_none() && req.limit.is_none() {
+        if req.enabled.is_none() && req.limit.is_none() && req.max_concurrency.is_none() {
             return Err(AdminServiceError::InvalidCredential(
-                "至少提供 enabled 或 limit 一个字段".to_string(),
+                "至少提供 enabled、limit 或 maxConcurrency 一个字段".to_string(),
             ));
         }
 
         self.token_manager
-            .set_account_rpm_limit_config(req.enabled, req.limit)
+            .set_account_rpm_limit_config(req.enabled, req.limit, req.max_concurrency)
             .map_err(|e| AdminServiceError::InvalidCredential(e.to_string()))?;
 
         Ok(self.get_account_rpm_limit_config())

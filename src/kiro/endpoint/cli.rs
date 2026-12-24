@@ -21,7 +21,9 @@ pub(crate) fn cli_user_agent(config: &Config, api: &str, api_version: &str) -> S
 }
 
 pub(crate) fn cli_x_amz_user_agent(config: &Config, api: &str, api_version: &str) -> String {
-    let client = (api == "kirocontrolplanebearer").then_some(",C").unwrap_or_default();
+    let client = (api == "kirocontrolplanebearer")
+        .then_some(",C")
+        .unwrap_or_default();
     format!(
         "aws-sdk-rust/1.6.0 ua/2.1 api/{api}/{api_version} os/{} lang/rust/1.94.1 m/F{client} app/AmazonQ-For-CLI",
         config.system_version,
@@ -89,17 +91,17 @@ impl KiroEndpoint for CliEndpoint {
         }
         req = req.header(
             "x-amzn-kiro-attempt",
-            format!("1;max={}", ctx.max_attempts),
+            format!("{};max={}", ctx.attempt, ctx.max_attempts),
         );
         if ctx.has_conversation_history {
             req = req.header("x-amzn-kiro-fallback", "0;max=0");
         }
         req.header("Authorization", format!("Bearer {}", ctx.token))
-        .header("amz-sdk-request", format!("attempt=1; max={}", ctx.max_attempts))
-        .header("amz-sdk-invocation-id", ctx.invocation_id)
-        .header("accept", "*/*")
-        .header("accept-encoding", "gzip")
-        .header("host", self.host(ctx))
+            .header("amz-sdk-request", ctx.sdk_request_header())
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("accept", "*/*")
+            .header("accept-encoding", "gzip")
+            .header("host", self.host(ctx))
     }
 
     fn decorate_mcp(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder {
@@ -122,10 +124,10 @@ impl KiroEndpoint for CliEndpoint {
         }
         req.header(
             "x-amzn-kiro-attempt",
-            format!("1;max={}", ctx.max_attempts),
+            format!("{};max={}", ctx.attempt, ctx.max_attempts),
         )
         .header("Authorization", format!("Bearer {}", ctx.token))
-        .header("amz-sdk-request", format!("attempt=1; max={}", ctx.max_attempts))
+        .header("amz-sdk-request", ctx.sdk_request_header())
         .header("amz-sdk-invocation-id", ctx.invocation_id)
         .header("accept", "*/*")
         .header("accept-encoding", "gzip")
@@ -351,8 +353,9 @@ mod tests {
         );
         assert_eq!(request.headers()["amz-sdk-invocation-id"], "invocation");
         let request_metadata = request.headers()["amz-sdk-request"].to_str().unwrap();
-        assert!(request_metadata.ends_with("attempt=1; max=3"));
-        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "1;max=3");
+        assert!(request_metadata.starts_with("ttl="));
+        assert!(request_metadata.ends_with("; attempt=2; max=3"));
+        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "2;max=3");
         assert!(!request.headers().contains_key("x-amzn-kiro-fallback"));
     }
 
@@ -372,7 +375,9 @@ mod tests {
                 raw.extend_from_slice(&chunk[..count]);
             }
             socket
-                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .write_all(
+                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
                 .await
                 .unwrap();
             String::from_utf8(raw).unwrap()
@@ -413,7 +418,10 @@ mod tests {
             .split("\r\n")
             .skip(1)
             .take_while(|line| !line.is_empty())
-            .filter_map(|line| line.split_once(':').map(|(name, _)| name.to_ascii_lowercase()))
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(name, _)| name.to_ascii_lowercase())
+            })
             .collect();
         assert_eq!(
             names,
@@ -460,9 +468,11 @@ mod tests {
         let body = r#"{"conversationState":{"conversationId":"c1","history":[{"assistantResponseMessage":{"content":"Understood. I will follow the client system prompt above."}},{"assistantResponseMessage":{"messageId":"existing-id","content":"real answer"}}],"currentMessage":{"userInputMessage":{"content":"next","origin":"AI_EDITOR"}}}}"#;
         let result = set_origin_kiro_cli(body);
         let value: serde_json::Value = serde_json::from_str(&result).unwrap();
-        assert!(value["conversationState"]["history"][0]["assistantResponseMessage"]
-            .get("messageId")
-            .is_none());
+        assert!(
+            value["conversationState"]["history"][0]["assistantResponseMessage"]
+                .get("messageId")
+                .is_none()
+        );
         assert_eq!(
             value["conversationState"]["history"][1]["assistantResponseMessage"]["messageId"],
             "existing-id"
@@ -482,5 +492,14 @@ mod tests {
     fn test_set_origin_kiro_cli_no_origin() {
         let body = r#"{"conversationState":{}}"#;
         assert_eq!(set_origin_kiro_cli(body), r#"{"conversationState":{}}"#);
+    }
+
+    #[test]
+    fn test_cli_v2_uses_captured_field_order() {
+        let body = r#"{"conversationState":{"history":[],"rootConversationId":"root","agentTaskType":"vibe","chatTriggerType":"MANUAL","currentMessage":{"userInputMessage":{"content":"hi"}},"conversationId":"c1"},"additionalModelRequestFields":{"output_config":{"effort":"high"}},"profileArn":"arn:test"}"#;
+        assert_eq!(
+            set_origin_kiro_cli(body),
+            r#"{"conversationState":{"conversationId":"c1","rootConversationId":"root","history":[],"currentMessage":{"userInputMessage":{"content":"hi"}},"chatTriggerType":"MANUAL","agentTaskType":"vibe"},"profileArn":"arn:test","additionalModelRequestFields":{"output_config":{"effort":"high"}}}"#
+        );
     }
 }

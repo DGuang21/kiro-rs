@@ -186,7 +186,6 @@ async fn main() {
         std::process::exit(1);
     });
     let token_manager = Arc::new(token_manager);
-    token_manager.start_model_cache_warmer();
     let mut kiro_provider = KiroProvider::new(
         token_manager.clone(),
         endpoints,
@@ -389,12 +388,10 @@ async fn main() {
         });
     }
 
-    let custom_headers_manager = model::custom_headers::CustomHeadersManager::new(
-        config.custom_headers.clone(),
-    );
-    let refusal_fallback_manager = model::refusal_fallback::RefusalFallbackManager::new(
-        config.refusal_fallback.clone(),
-    );
+    let custom_headers_manager =
+        model::custom_headers::CustomHeadersManager::new(config.custom_headers.clone());
+    let refusal_fallback_manager =
+        model::refusal_fallback::RefusalFallbackManager::new(config.refusal_fallback.clone());
     {
         let fb_cfg = refusal_fallback_manager.config();
         if fb_cfg.enabled {
@@ -522,12 +519,16 @@ async fn main() {
     // with_connect_info：把 TCP 对端地址注入请求扩展，直连部署下作为客户端 IP 的兜底
     let (stopping, stopped) = tokio::sync::oneshot::channel();
     let server = async move {
-        axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-            .with_graceful_shutdown(async move {
-                shutdown_signal().await;
-                tracing::info!("收到退出信号，停止接单并等待在途请求");
-                let _ = stopping.send(());
-            }).await
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            tracing::info!("收到退出信号，停止接单并等待在途请求");
+            let _ = stopping.send(());
+        })
+        .await
     };
     tokio::pin!(server);
     tokio::select! {
@@ -543,20 +544,24 @@ async fn main() {
         }
     }
     if let Some(store) = kiro_provider.cost_store()
-        && let Err(error) = store.shutdown().await {
-            tracing::error!(%error, "成本账本未能完成停机排空");
+        && let Err(error) = store.shutdown().await
+    {
+        tracing::error!(%error, "成本账本未能完成停机排空");
     }
 }
 
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
-        let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("安装 SIGTERM 处理器失败");
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("安装 SIGTERM 处理器失败");
         tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = terminate.recv() => {} }
     }
     #[cfg(not(unix))]
-    { let _ = tokio::signal::ctrl_c().await; }
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: String) {
@@ -564,18 +569,24 @@ fn merge_environment_api_key(credentials: &mut Vec<KiroCredentials>, api_key: St
         tracing::warn!("KIRO_API_KEY 环境变量已设置但为空，视为未配置");
         return;
     }
-    if credentials.iter().any(|credential| credential.kiro_api_key.as_deref() == Some(&api_key)) {
+    if credentials
+        .iter()
+        .any(|credential| credential.kiro_api_key.as_deref() == Some(&api_key))
+    {
         tracing::info!("KIRO_API_KEY 已存在于凭据文件，沿用原记录及其配置");
         return;
     }
     tracing::info!("检测到新的 KIRO_API_KEY，添加 API Key 凭据");
-    credentials.insert(0, KiroCredentials {
-        kiro_api_key: Some(api_key),
-        auth_method: Some("api_key".to_string()),
-        priority: 0,
-        created_at: Some(chrono::Utc::now().to_rfc3339()),
-        ..Default::default()
-    });
+    credentials.insert(
+        0,
+        KiroCredentials {
+            kiro_api_key: Some(api_key),
+            auth_method: Some("api_key".to_string()),
+            priority: 0,
+            created_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..Default::default()
+        },
+    );
 }
 
 /// 文件不存在时初始化配置/凭证文件

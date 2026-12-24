@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use crate::kiro::model::requests::conversation::{
     AssistantMessage, ConversationState, CurrentMessage, HistoryAssistantMessage,
-    HistoryUserMessage, KiroImage, KiroReasoningContent, Message, UserInputMessage, UserInputMessageContext, UserMessage,
+    HistoryUserMessage, KiroImage, KiroReasoningContent, Message, UserInputMessage,
+    UserInputMessageContext, UserMessage,
 };
 use crate::kiro::model::requests::kiro::{
     AdditionalModelRequestFields, KiroOutputConfig, KiroReasoningConfig,
@@ -65,32 +66,46 @@ fn normalize_json_schema(schema: serde_json::Value) -> serde_json::Value {
     }
 
     // properties（必须是 object）；递归规范化每个 property 的子 schema
-    match obj.remove("properties") {
+    match obj.get_mut("properties") {
         Some(serde_json::Value::Object(props)) => {
-            let normalized: serde_json::Map<String, serde_json::Value> = props
+            let normalized: serde_json::Map<String, serde_json::Value> = std::mem::take(props)
                 .into_iter()
                 .map(|(k, v)| (k, normalize_property_schema(v)))
                 .collect();
-            obj.insert("properties".to_string(), serde_json::Value::Object(normalized));
+            *props = normalized;
         }
-        _ => { obj.insert("properties".to_string(), serde_json::Value::Object(serde_json::Map::new())); }
+        Some(value) => {
+            *value = serde_json::Value::Object(serde_json::Map::new());
+        }
+        None => {
+            obj.insert(
+                "properties".to_string(),
+                serde_json::Value::Object(serde_json::Map::new()),
+            );
+        }
     }
 
-    // required（必须是 string 数组）
-    let required = match obj.remove("required") {
-        Some(serde_json::Value::Array(arr)) => serde_json::Value::Array(
-            arr.into_iter()
-                .filter_map(|v| v.as_str().map(|s| serde_json::Value::String(s.to_string())))
-                .collect(),
-        ),
-        _ => serde_json::Value::Array(Vec::new()),
-    };
-    obj.insert("required".to_string(), required);
+    // required（必须是 string 数组），原地更新以保留输入字段顺序。
+    if let Some(value) = obj.get_mut("required") {
+        let current = std::mem::take(value);
+        *value = match current {
+            serde_json::Value::Array(arr) => serde_json::Value::Array(
+                arr.into_iter()
+                    .filter_map(|v| v.as_str().map(|s| serde_json::Value::String(s.to_string())))
+                    .collect(),
+            ),
+            _ => serde_json::Value::Array(Vec::new()),
+        };
+    } else {
+        obj.insert("required".to_string(), serde_json::Value::Array(Vec::new()));
+    }
 
-    // additionalProperties（允许 bool 或 object，其他按 true 处理）
+    // 官方工具 schema 未声明时不补 additionalProperties；显式 bool / object 原样保留。
     match obj.get("additionalProperties") {
         Some(serde_json::Value::Bool(_)) | Some(serde_json::Value::Object(_)) => {}
-        _ => { obj.insert("additionalProperties".to_string(), serde_json::Value::Bool(true)); }
+        _ => {
+            obj.remove("additionalProperties");
+        }
     }
 
     serde_json::Value::Object(obj)
@@ -122,7 +137,12 @@ fn strip_top_level_combinators(obj: &mut serde_json::Map<String, serde_json::Val
             if m.get("type").and_then(|v| v.as_str()) != Some("object") {
                 continue;
             }
-            for key in &["properties", "required", "additionalProperties", "description"] {
+            for key in &[
+                "properties",
+                "required",
+                "additionalProperties",
+                "description",
+            ] {
                 if let Some(val) = m.get(*key) {
                     obj.entry(key.to_string()).or_insert_with(|| val.clone());
                 }
@@ -146,10 +166,18 @@ fn normalize_property_schema(schema: serde_json::Value) -> serde_json::Value {
     obj.remove("$schema");
 
     // exclusiveMinimum/exclusiveMaximum：Draft 2019-09+ 为数字，Draft 07 为 bool；移除数字形式
-    if obj.get("exclusiveMinimum").and_then(|v| v.as_f64()).is_some() {
+    if obj
+        .get("exclusiveMinimum")
+        .and_then(|v| v.as_f64())
+        .is_some()
+    {
         obj.remove("exclusiveMinimum");
     }
-    if obj.get("exclusiveMaximum").and_then(|v| v.as_f64()).is_some() {
+    if obj
+        .get("exclusiveMaximum")
+        .and_then(|v| v.as_f64())
+        .is_some()
+    {
         obj.remove("exclusiveMaximum");
     }
 
@@ -162,18 +190,24 @@ fn normalize_property_schema(schema: serde_json::Value) -> serde_json::Value {
         }
     }
 
-    // 递归处理嵌套 properties
-    if let Some(serde_json::Value::Object(props)) = obj.remove("properties") {
-        let normalized: serde_json::Map<String, serde_json::Value> = props
+    // 递归处理嵌套 properties，保留字段在原始 schema 中的位置。
+    if obj
+        .get("properties")
+        .is_some_and(|value| !value.is_object())
+    {
+        obj.remove("properties");
+    }
+    if let Some(serde_json::Value::Object(props)) = obj.get_mut("properties") {
+        let normalized: serde_json::Map<String, serde_json::Value> = std::mem::take(props)
             .into_iter()
             .map(|(k, v)| (k, normalize_property_schema(v)))
             .collect();
-        obj.insert("properties".to_string(), serde_json::Value::Object(normalized));
+        *props = normalized;
     }
 
     // 递归处理 items（数组元素 schema）
-    if let Some(items) = obj.remove("items") {
-        obj.insert("items".to_string(), normalize_property_schema(items));
+    if let Some(items) = obj.get_mut("items") {
+        *items = normalize_property_schema(std::mem::take(items));
     }
 
     serde_json::Value::Object(obj)
@@ -207,7 +241,8 @@ pub(crate) const CLIENT_SYSTEM_PROMPT_ACK: &str =
     "Understood. I will follow the client system prompt above.";
 
 /// 没有系统提示、只有 thinking 配置时的那对消息里的 assistant 一句。
-pub(crate) const THINKING_CONFIG_ACK: &str = "Understood. I will use the thinking configuration above.";
+pub(crate) const THINKING_CONFIG_ACK: &str =
+    "Understood. I will use the thinking configuration above.";
 
 /// 历史里的工具调用没有拿到结果（客户端中断等）时，网关补的 tool_result 内容。
 pub(crate) const INTERRUPTED_TOOL_RESULT: &str = "Tool use was cancelled by the user";
@@ -519,8 +554,7 @@ fn normalize_effort_for_model(model_id: &str, raw_effort: &str) -> Option<String
     // grok-4.7 上游 reasoning.effort 枚举为 low/medium/high/xhigh，不接受 max
     //（实测 400 REQUEST_BODY_INVALID）。`max` 映射到已验证通过的最高档 `xhigh`。
     // GPT-5.6 的 max 保持原样下发。
-    let normalized = if requested == EffortTier::None
-        && !model_uses_gpt_reasoning_effort(model_id)
+    let normalized = if requested == EffortTier::None && !model_uses_gpt_reasoning_effort(model_id)
     {
         EffortTier::High
     } else if requested == EffortTier::XHigh && !model_supports_xhigh_effort(model_id) {
@@ -774,15 +808,15 @@ pub(crate) fn compute_thinking_match(
         None => return Some(tm::MISMATCH),
     };
     let is_numeric_budget = client_kind == "enabled" && client_raw_val.parse::<i32>().is_ok();
-    let client_tier: Option<EffortTier> = if client_kind == "adaptive" && client_raw_val == "default"
-    {
-        None
-    } else if is_numeric_budget {
-        let budget = client_raw_val.parse::<i32>().unwrap_or(20000);
-        EffortTier::parse(effort_from_budget_tokens(budget))
-    } else {
-        EffortTier::parse(client_raw_val)
-    };
+    let client_tier: Option<EffortTier> =
+        if client_kind == "adaptive" && client_raw_val == "default" {
+            None
+        } else if is_numeric_budget {
+            let budget = client_raw_val.parse::<i32>().unwrap_or(20000);
+            EffortTier::parse(effort_from_budget_tokens(budget))
+        } else {
+            EffortTier::parse(client_raw_val)
+        };
 
     // 上游未下发控制，或网关吞掉思考，或上游 0 思考返回 -> 异常
     if matches!(
@@ -1086,11 +1120,7 @@ pub fn convert_request_with_mode(
     req: &MessagesRequest,
     tool_compatibility_mode: ToolCompatibilityMode,
 ) -> Result<ConversionResult, ConversionError> {
-    convert_request_with_purpose(
-        req,
-        tool_compatibility_mode,
-        ConversionPurpose::Generate,
-    )
+    convert_request_with_purpose(req, tool_compatibility_mode, ConversionPurpose::Generate)
 }
 
 pub(crate) fn convert_request_with_purpose(
@@ -1106,7 +1136,12 @@ pub(crate) fn convert_request_with_history_reasoning(
     tool_compatibility_mode: ToolCompatibilityMode,
     enabled: bool,
 ) -> Result<ConversionResult, ConversionError> {
-    convert_request_with_history_options(req, tool_compatibility_mode, ConversionPurpose::Generate, enabled)
+    convert_request_with_history_options(
+        req,
+        tool_compatibility_mode,
+        ConversionPurpose::Generate,
+        enabled,
+    )
 }
 
 fn convert_request_with_history_options(
@@ -1349,10 +1384,7 @@ fn convert_request_with_history_options(
     }
 
     if !tool_name_map.is_empty() {
-        tracing::info!(
-            "工具名称映射: {} 个超长名称已缩短",
-            tool_name_map.len()
-        );
+        tracing::info!("工具名称映射: {} 个超长名称已缩短", tool_name_map.len());
     }
 
     // 14. Extract effort into AdditionalModelRequestFields only for models that accept it.
@@ -1449,9 +1481,12 @@ fn process_message_content(
                         // 顶层图片正常附上时不加文字（保持既有消息内容不变），
                         // 没发出去的留占位，让模型知道这里有过一张图。
                         let outcome = match block.source {
-                            Some(source) => {
-                                extract_kiro_image(&source, "an earlier user message", dedup, images)
-                            }
+                            Some(source) => extract_kiro_image(
+                                &source,
+                                "an earlier user message",
+                                dedup,
+                                images,
+                            ),
                             None => ImageOutcome::Unsupported(
                                 "[image omitted: the image block has no source]".to_string(),
                             ),
@@ -1506,8 +1541,14 @@ fn unsupported_block_placeholder(item: &serde_json::Value) -> String {
         .filter(|t| !t.is_empty())
         .unwrap_or("unknown");
     if block_type == "document" {
-        if let Some(title) = item.get("title").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
-            return format!("[document \"{title}\" omitted: documents are not supported by this gateway]");
+        if let Some(title) = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+        {
+            return format!(
+                "[document \"{title}\" omitted: documents are not supported by this gateway]"
+            );
         }
         return "[document omitted: documents are not supported by this gateway]".to_string();
     }
@@ -1542,7 +1583,10 @@ fn extract_kiro_image(
         } else {
             source.source_type.as_str()
         };
-        tracing::warn!(source_type = kind, "图片没有 base64 数据（Kiro 只收 base64 图片），留占位文字");
+        tracing::warn!(
+            source_type = kind,
+            "图片没有 base64 数据（Kiro 只收 base64 图片），留占位文字"
+        );
         return ImageOutcome::Unsupported(format!(
             "[image omitted: {kind} image source is not supported by this gateway, only base64 images are]"
         ));
@@ -1565,7 +1609,10 @@ fn extract_kiro_image(
     dedup.insert(digest, origin.to_string());
     let cfg = ResizeConfig::from_env();
     let processed = maybe_shrink_image(cfg, &format, &source.data);
-    images.push(KiroImage::from_base64(processed.format, processed.data_base64));
+    images.push(KiroImage::from_base64(
+        processed.format,
+        processed.data_base64,
+    ));
     ImageOutcome::Attached(images.len())
 }
 
@@ -1787,7 +1834,9 @@ fn validate_tool_pairing(
     let mut unpaired_tool_use_ids: HashSet<String> = history
         .last()
         .and_then(|message| match message {
-            Message::Assistant(assistant) => assistant.assistant_response_message.tool_uses.as_ref(),
+            Message::Assistant(assistant) => {
+                assistant.assistant_response_message.tool_uses.as_ref()
+            }
             Message::User(_) => None,
         })
         .into_iter()
@@ -2165,8 +2214,16 @@ fn map_tool_input_to_kiro(
         }
         ("Edit", "str_replace") => {
             maybe_insert(&mut out, "path", take_first(&obj, &["file_path", "path"]));
-            maybe_insert(&mut out, "oldStr", take_first(&obj, &["old_string", "oldStr"]));
-            maybe_insert(&mut out, "newStr", take_first(&obj, &["new_string", "newStr"]));
+            maybe_insert(
+                &mut out,
+                "oldStr",
+                take_first(&obj, &["old_string", "oldStr"]),
+            );
+            maybe_insert(
+                &mut out,
+                "newStr",
+                take_first(&obj, &["new_string", "newStr"]),
+            );
         }
         ("Bash", "execute_bash") => {
             maybe_insert(&mut out, "command", take_first(&obj, &["command"]));
@@ -2255,11 +2312,19 @@ fn map_tool_input_from_kiro(kiro_name: &str, input: serde_json::Value) -> serde_
     let mut out = serde_json::Map::new();
     match kiro_name {
         "fs_write" => {
-            maybe_insert(&mut out, "file_path", take_first(&obj, &["path", "file_path"]));
+            maybe_insert(
+                &mut out,
+                "file_path",
+                take_first(&obj, &["path", "file_path"]),
+            );
             maybe_insert(&mut out, "content", take_first(&obj, &["text", "content"]));
         }
         "str_replace" => {
-            maybe_insert(&mut out, "file_path", take_first(&obj, &["path", "file_path"]));
+            maybe_insert(
+                &mut out,
+                "file_path",
+                take_first(&obj, &["path", "file_path"]),
+            );
             maybe_insert(
                 &mut out,
                 "old_string",
@@ -2276,7 +2341,11 @@ fn map_tool_input_from_kiro(kiro_name: &str, input: serde_json::Value) -> serde_
             maybe_insert(&mut out, "timeout", take_first(&obj, &["timeout"]));
         }
         "read_file" => {
-            maybe_insert(&mut out, "file_path", take_first(&obj, &["path", "file_path"]));
+            maybe_insert(
+                &mut out,
+                "file_path",
+                take_first(&obj, &["path", "file_path"]),
+            );
             let start = obj.get("start_line").and_then(optional_number);
             let end = obj.get("end_line").and_then(optional_number);
             if let Some(start) = start {
@@ -2294,7 +2363,11 @@ fn map_tool_input_from_kiro(kiro_name: &str, input: serde_json::Value) -> serde_
         }
         "grep_search" => {
             maybe_insert(&mut out, "pattern", take_first(&obj, &["query", "pattern"]));
-            maybe_insert(&mut out, "glob", take_first(&obj, &["includePattern", "glob"]));
+            maybe_insert(
+                &mut out,
+                "glob",
+                take_first(&obj, &["includePattern", "glob"]),
+            );
             maybe_insert(
                 &mut out,
                 "case_sensitive",
@@ -2565,7 +2638,6 @@ fn generate_thinking_prefix(req: &MessagesRequest, model_id: &str) -> Option<Str
     None
 }
 
-
 /// 检查内容是否已包含thinking标签
 fn has_thinking_tags(content: &str) -> bool {
     content.contains("<thinking_mode>") || content.contains("<max_thinking_length>")
@@ -2623,7 +2695,8 @@ fn merge_trailing_user_messages(
 fn normalize_system_messages(
     messages: &[super::types::Message],
 ) -> Result<Option<Vec<super::types::Message>>, ConversionError> {
-    let known = |m: &super::types::Message| matches!(m.role.as_str(), "user" | "assistant" | "system");
+    let known =
+        |m: &super::types::Message| matches!(m.role.as_str(), "user" | "assistant" | "system");
     if messages.iter().all(|m| known(m) && m.role != "system") {
         return Ok(None);
     }
@@ -2672,10 +2745,20 @@ fn system_message_text(content: &serde_json::Value) -> String {
 /// 按 Anthropic 文档（extended thinking 的 "thinking block caching behavior" 一节）：
 /// Opus 4.5 及以后的模型默认保留之前所有 thinking；更早的模型在出现非 tool_result 的
 /// user 内容后忽略之前的 thinking。Sonnet 4.5、Haiku 4.5 早于 Opus 4.5，按旧规则；
-/// Sonnet 4.6 及以后、5 系按新规则。非 Claude 模型（GPT 等）按旧规则：推理内容只在
-/// 本回合的工具循环里有用。
+/// Sonnet 4.6 及以后、5 系按新规则。Grok 按实测保留 redacted reasoning；
+/// 其他非 Claude 模型（GPT 等）按旧规则：推理内容只在本回合的工具循环里有用。
+fn model_requires_prior_thinking(model_id: &str) -> bool {
+    model_id
+        .trim()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("grok-"))
+}
+
 fn model_keeps_prior_thinking(model_id: &str) -> bool {
     let id = model_id.trim().to_ascii_lowercase();
+    if model_requires_prior_thinking(&id) {
+        return true;
+    }
     let Some(rest) = id.strip_prefix("claude-") else {
         return false;
     };
@@ -2709,16 +2792,18 @@ fn finished_assistant_turns(messages: &[super::types::Message]) -> usize {
         m.role == "user"
             && match &m.content {
                 serde_json::Value::String(s) => !s.trim().is_empty(),
-                serde_json::Value::Array(blocks) => blocks.iter().any(|b| {
-                    match b.get("type").and_then(|v| v.as_str()) {
-                        Some("tool_result") => false,
-                        Some("text") => b
-                            .get("text")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|t| !t.trim().is_empty()),
-                        _ => true,
-                    }
-                }),
+                serde_json::Value::Array(blocks) => {
+                    blocks
+                        .iter()
+                        .any(|b| match b.get("type").and_then(|v| v.as_str()) {
+                            Some("tool_result") => false,
+                            Some("text") => b
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|t| !t.trim().is_empty()),
+                            _ => true,
+                        })
+                }
                 _ => false,
             }
     };
@@ -2779,7 +2864,10 @@ fn build_history(
         if is_claude_code_mode(mode) && has_chunked_tools(req) {
             parts.push(SYSTEM_CHUNKED_POLICY.to_string());
         }
-        history.push(Message::User(HistoryUserMessage::new(parts.join("\n"), model_id)));
+        history.push(Message::User(HistoryUserMessage::new(
+            parts.join("\n"),
+            model_id,
+        )));
         history.push(Message::Assistant(HistoryAssistantMessage::new(
             CLIENT_SYSTEM_PROMPT_ACK,
         )));
@@ -2803,6 +2891,8 @@ fn build_history(
     } else {
         finished_assistant_turns(&req.messages)
     };
+    let reasoning_history_enabled =
+        native_reasoning_history_enabled || model_requires_prior_thinking(model_id);
     let mut assistant_ordinal = 0usize;
     let mut buffer_keeps_thinking = true;
 
@@ -2836,7 +2926,8 @@ fn build_history(
             }
             // 连续多条 assistant 之间没有 user，必然在同一个回合里，按第一条判定
             if assistant_buffer.is_empty() {
-                buffer_keeps_thinking = native_reasoning_history_enabled && assistant_ordinal >= finished_turns;
+                buffer_keeps_thinking =
+                    reasoning_history_enabled && assistant_ordinal >= finished_turns;
             }
             assistant_ordinal += 1;
             // 累积 assistant 消息（支持连续多条）
@@ -2925,9 +3016,16 @@ fn history_reasoning_content(
     if !keep_thinking || purpose != ConversionPurpose::Generate {
         return None;
     }
-    let mut blocks = messages.iter().filter_map(|m| m.content.as_array()).flatten()
-        .filter(|b| matches!(b.get("type").and_then(|v| v.as_str()),
-            Some("thinking" | "redacted_thinking")));
+    let mut blocks = messages
+        .iter()
+        .filter_map(|m| m.content.as_array())
+        .flatten()
+        .filter(|b| {
+            matches!(
+                b.get("type").and_then(|v| v.as_str()),
+                Some("thinking" | "redacted_thinking")
+            )
+        });
     let block = blocks.next()?;
     if blocks.next().is_some() {
         return None;
@@ -2936,20 +3034,26 @@ fn history_reasoning_content(
         "thinking" => {
             let text = block.get("thinking")?.as_str()?;
             let signature = block.get("signature")?.as_str()?;
-            if text.is_empty() || signature.trim().is_empty()
+            if text.is_empty()
+                || signature.trim().is_empty()
                 || signature.trim() == super::stream::THINKING_SIGNATURE_PLACEHOLDER
             {
                 return None;
             }
             Some(KiroReasoningContent::ReasoningText {
-                text: text.to_owned(), signature: Some(signature.to_owned()),
+                text: text.to_owned(),
+                signature: Some(signature.to_owned()),
             })
         }
         "redacted_thinking" => {
             use base64::Engine;
             let data = block.get("data")?.as_str()?;
-            let decoded = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            if decoded.is_empty() { return None; }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
+            if decoded.is_empty() {
+                return None;
+            }
             Some(KiroReasoningContent::RedactedContent(data.to_owned()))
         }
         _ => None,
@@ -3019,11 +3123,7 @@ fn convert_assistant_message(
                                     (COMPACTION_HISTORY_TOOL_NAME.to_string(), input)
                                 } else {
                                     (
-                                        map_client_tool_name_to_kiro(
-                                            &name,
-                                            tool_name_map,
-                                            mode,
-                                        ),
+                                        map_client_tool_name_to_kiro(&name, tool_name_map, mode),
                                         map_tool_input_to_kiro(&name, input, mode)?,
                                     )
                                 };
@@ -3173,10 +3273,15 @@ mod tests {
             }))
         };
         let has_policy = |req: &MessagesRequest| {
-            convert_request(req).unwrap().conversation_state.history.iter().any(|m| {
-                matches!(m, Message::User(u)
+            convert_request(req)
+                .unwrap()
+                .conversation_state
+                .history
+                .iter()
+                .any(|m| {
+                    matches!(m, Message::User(u)
                     if u.user_input_message.content.contains("Complete all chunked operations"))
-            })
+                })
         };
         assert!(has_policy(&build("Write")));
         assert!(!has_policy(&build("run_code")));
@@ -3189,11 +3294,7 @@ mod tests {
                 .unwrap()
                 .contains("sonnet")
         );
-        assert!(
-            map_model("claude-sonnet-4-6")
-                .unwrap()
-                .contains("sonnet")
-        );
+        assert!(map_model("claude-sonnet-4-6").unwrap().contains("sonnet"));
     }
 
     #[test]
@@ -3755,7 +3856,10 @@ mod tests {
             "claude-sonnet-5",
             "claude-opus-5.5",
         ] {
-            assert!(model_supports_native_reasoning(m), "{m} 应支持原生 reasoning");
+            assert!(
+                model_supports_native_reasoning(m),
+                "{m} 应支持原生 reasoning"
+            );
         }
         for m in [
             "claude-sonnet-4.8",
@@ -3922,6 +4026,22 @@ mod tests {
             "items": {"type": "string"}
         }));
         assert_eq!(s["type"], "object", "顶层 type 非 object 应被强制修正");
+        assert!(s.get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn normalize_schema_preserves_existing_field_order() {
+        let input = serde_json::json!({
+            "description": "ordered",
+            "type": "object",
+            "required": [],
+            "properties": {"items": {"type": "array", "items": {"type": "string"}}}
+        });
+        let normalized = normalize_json_schema(input.clone());
+        assert_eq!(
+            serde_json::to_string(&normalized).unwrap(),
+            serde_json::to_string(&input).unwrap()
+        );
     }
 
     #[test]
@@ -4017,7 +4137,11 @@ mod tests {
         let Message::Assistant(assistant) = &history[0] else {
             unreachable!();
         };
-        let tool_uses = assistant.assistant_response_message.tool_uses.as_ref().unwrap();
+        let tool_uses = assistant
+            .assistant_response_message
+            .tool_uses
+            .as_ref()
+            .unwrap();
         assert_eq!(tool_uses[0].name, DUMMY_TOOL_NAME);
         assert_eq!(tool_uses[1].name, "fs_write");
     }
@@ -4036,13 +4160,18 @@ mod tests {
 
     #[test]
     fn test_shorten_tool_name_deterministic() {
-        let long_name = "mcp__some_very_long_server_name__some_very_long_tool_name_that_exceeds_limit";
+        let long_name =
+            "mcp__some_very_long_server_name__some_very_long_tool_name_that_exceeds_limit";
         assert!(long_name.len() > TOOL_NAME_MAX_LEN);
 
         let short1 = shorten_tool_name(long_name);
         let short2 = shorten_tool_name(long_name);
         assert_eq!(short1, short2, "相同输入应产生相同的短名称");
-        assert!(short1.len() <= TOOL_NAME_MAX_LEN, "短名称长度应 <= 63，实际 {}", short1.len());
+        assert!(
+            short1.len() <= TOOL_NAME_MAX_LEN,
+            "短名称长度应 <= 63，实际 {}",
+            short1.len()
+        );
     }
 
     #[test]
@@ -4074,7 +4203,7 @@ mod tests {
     // ---- Tool Call 双向兼容（ClaudeCode 内置工具名/入参映射）----
 
     fn cc_tool(name: &str) -> super::super::types::Tool {
-        let mut schema = std::collections::BTreeMap::new();
+        let mut schema = serde_json::Map::new();
         schema.insert("type".to_string(), serde_json::json!("object"));
         schema.insert("properties".to_string(), serde_json::json!({}));
         super::super::types::Tool {
@@ -4096,7 +4225,10 @@ mod tests {
         assert_eq!(claude_code_tool_name_to_kiro("Glob"), Some("file_search"));
         assert_eq!(claude_code_tool_name_to_kiro("Grep"), Some("grep_search"));
         assert_eq!(claude_code_tool_name_to_kiro("LS"), Some("list_directory"));
-        assert_eq!(claude_code_tool_name_to_kiro("WebSearch"), Some("web_search"));
+        assert_eq!(
+            claude_code_tool_name_to_kiro("WebSearch"),
+            Some("web_search")
+        );
         assert_eq!(claude_code_tool_name_to_kiro("MyTool"), None);
     }
 
@@ -4191,16 +4323,31 @@ mod tests {
                 "name":"Write", "description":"Keep this client-defined contract unchanged.",
                 "input_schema":schema
             }]
-        })).unwrap();
+        }))
+        .unwrap();
         let result = convert_request_with_mode(&request, ToolCompatibilityMode::Raw).unwrap();
-        let tool = &result.conversation_state.current_message.user_input_message
-            .user_input_message_context.tools[0].tool_specification;
+        let tool = &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tools[0]
+            .tool_specification;
         assert_eq!(tool.name, "Write");
-        assert_eq!(tool.description, "Keep this client-defined contract unchanged.");
+        assert_eq!(
+            tool.description,
+            "Keep this client-defined contract unchanged."
+        );
         assert_eq!(tool.input_schema.json, schema);
-        assert!(!serde_json::to_string(&result.conversation_state).unwrap().contains("50 lines"));
-        let input = serde_json::json!({"file_path":"/example","content":"hello","client_tag":"keep-me"});
-        let (name, restored) = restore_tool_use_for_client("Write", input.clone(), &result.tool_name_map);
+        assert!(
+            !serde_json::to_string(&result.conversation_state)
+                .unwrap()
+                .contains("50 lines")
+        );
+        let input =
+            serde_json::json!({"file_path":"/example","content":"hello","client_tag":"keep-me"});
+        let (name, restored) =
+            restore_tool_use_for_client("Write", input.clone(), &result.tool_name_map);
         assert_eq!(name, "Write");
         assert_eq!(restored, input);
     }
@@ -4224,7 +4371,10 @@ mod tests {
         assert_eq!(read["path"], serde_json::json!("/a"));
         assert_eq!(read["start_line"], serde_json::json!(10));
         assert_eq!(read["end_line"], serde_json::json!(14)); // 10 + 5 - 1
-        assert!(read.get("explanation").is_some(), "Read 缺省注入 explanation");
+        assert!(
+            read.get("explanation").is_some(),
+            "Read 缺省注入 explanation"
+        );
     }
 
     #[test]
@@ -4280,7 +4430,8 @@ mod tests {
     #[test]
     fn cc_raw_mode_input_passthrough() {
         let input = serde_json::json!({"file_path": "/a.txt", "content": "hi"});
-        let out = map_tool_input_to_kiro("Write", input.clone(), ToolCompatibilityMode::Raw).unwrap();
+        let out =
+            map_tool_input_to_kiro("Write", input.clone(), ToolCompatibilityMode::Raw).unwrap();
         assert_eq!(out, input, "Raw 模式入参原样透传");
     }
 
@@ -4348,30 +4499,35 @@ mod tests {
         };
         // convert_request 测试垫片默认 ClaudeCode 模式。
         let result = convert_request(&req).unwrap();
-        assert_eq!(result.tool_name_map.get("fs_write").map(|s| s.as_str()), Some("Write"));
-        assert_eq!(result.tool_name_map.get("read_file").map(|s| s.as_str()), Some("Read"));
+        assert_eq!(
+            result.tool_name_map.get("fs_write").map(|s| s.as_str()),
+            Some("Write")
+        );
+        assert_eq!(
+            result.tool_name_map.get("read_file").map(|s| s.as_str()),
+            Some("Read")
+        );
     }
 
     #[test]
     fn test_tool_name_mapping_in_convert_request() {
         use super::super::types::{Message as AnthropicMessage, Tool as AnthropicTool};
 
-        let long_tool_name = "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
+        let long_tool_name =
+            "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
         assert!(long_tool_name.len() > TOOL_NAME_MAX_LEN);
 
-        let mut schema = std::collections::BTreeMap::new();
+        let mut schema = serde_json::Map::new();
         schema.insert("type".to_string(), serde_json::json!("object"));
         schema.insert("properties".to_string(), serde_json::json!({}));
 
         let req = MessagesRequest {
             model: "claude-sonnet-4.5".to_string(),
             max_tokens: 1024,
-            messages: vec![
-                AnthropicMessage {
-                    role: "user".to_string(),
-                    content: serde_json::json!("test"),
-                },
-            ],
+            messages: vec![AnthropicMessage {
+                role: "user".to_string(),
+                content: serde_json::json!("test"),
+            }],
             system: None,
             stream: false,
             tools: Some(vec![AnthropicTool {
@@ -4400,8 +4556,12 @@ mod tests {
         assert!(short.len() <= TOOL_NAME_MAX_LEN);
 
         // Kiro 请求中的工具名应该是短名称
-        let tools = &result.conversation_state.current_message.user_input_message
-            .user_input_message_context.tools;
+        let tools = &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tools;
         assert_eq!(tools[0].tool_specification.name, *short);
     }
 
@@ -4409,9 +4569,10 @@ mod tests {
     fn test_tool_name_mapping_in_history() {
         use super::super::types::{Message as AnthropicMessage, Tool as AnthropicTool};
 
-        let long_tool_name = "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
+        let long_tool_name =
+            "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
 
-        let mut schema = std::collections::BTreeMap::new();
+        let mut schema = serde_json::Map::new();
         schema.insert("type".to_string(), serde_json::json!("object"));
         schema.insert("properties".to_string(), serde_json::json!({}));
 
@@ -4651,7 +4812,9 @@ mod tests {
 
         assert!(!tools.is_empty(), "tools 列表不应为空");
         assert!(
-            tools.iter().any(|t| t.tool_specification.name == DUMMY_TOOL_NAME),
+            tools
+                .iter()
+                .any(|t| t.tool_specification.name == DUMMY_TOOL_NAME),
             "不可用的历史工具应改成 dummy"
         );
     }
@@ -4737,9 +4900,20 @@ mod tests {
         // agentContinuationId 由 conversationId 确定性派生：同一会话两次转换必须相同，
         // 且保持 UUID 格式（上游按 36 字符 UUID 接受）。
         let again = convert_request(&req).unwrap();
-        let first_acid = result.conversation_state.agent_continuation_id.clone().unwrap();
-        let second_acid = again.conversation_state.agent_continuation_id.clone().unwrap();
-        assert_eq!(first_acid, second_acid, "同一会话的 agentContinuationId 必须稳定");
+        let first_acid = result
+            .conversation_state
+            .agent_continuation_id
+            .clone()
+            .unwrap();
+        let second_acid = again
+            .conversation_state
+            .agent_continuation_id
+            .clone()
+            .unwrap();
+        assert_eq!(
+            first_acid, second_acid,
+            "同一会话的 agentContinuationId 必须稳定"
+        );
         assert!(is_valid_uuid(&first_acid));
         assert_ne!(
             first_acid, result.conversation_state.conversation_id,
@@ -5101,7 +5275,10 @@ mod tests {
             panic!("应该是 Assistant 消息");
         }
         if let Message::User(ref user_msg) = history[2] {
-            let results = &user_msg.user_input_message.user_input_message_context.tool_results;
+            let results = &user_msg
+                .user_input_message
+                .user_input_message_context
+                .tool_results;
             let ids: Vec<&str> = results.iter().map(|r| r.tool_use_id.as_str()).collect();
             assert_eq!(ids, vec!["tool-1", "tool-3"]);
             assert!(results.iter().all(|r| r.status.as_deref() == Some("error")));
@@ -5173,11 +5350,25 @@ mod tests {
         .expect("合并应成功");
 
         let content = &result.assistant_response_message.content;
-        assert!(!content.contains("<thinking>"), "reasoning must not be answer text");
-        assert!(result.assistant_response_message.reasoning_content.is_none());
-        assert!(content.contains("Let me read that file"), "应包含第二条消息的 text 内容");
+        assert!(
+            !content.contains("<thinking>"),
+            "reasoning must not be answer text"
+        );
+        assert!(
+            result
+                .assistant_response_message
+                .reasoning_content
+                .is_none()
+        );
+        assert!(
+            content.contains("Let me read that file"),
+            "应包含第二条消息的 text 内容"
+        );
 
-        let tool_uses = result.assistant_response_message.tool_uses.expect("应有 tool_uses");
+        let tool_uses = result
+            .assistant_response_message
+            .tool_uses
+            .expect("应有 tool_uses");
         assert_eq!(tool_uses.len(), 1);
         assert_eq!(tool_uses[0].tool_use_id, "toolu_01ABC");
     }
@@ -5228,7 +5419,11 @@ mod tests {
         };
 
         let result = convert_request(&req);
-        assert!(result.is_ok(), "连续 assistant 消息场景不应报错: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "连续 assistant 消息场景不应报错: {:?}",
+            result.err()
+        );
 
         let state = result.unwrap().conversation_state;
         let mut found_tool_use = false;
@@ -5291,7 +5486,11 @@ mod tests {
         let msg = &result.conversation_state.current_message.user_input_message;
 
         // image is lifted to the top-level images
-        assert_eq!(msg.images.len(), 1, "image in tool_result should be lifted to top-level images");
+        assert_eq!(
+            msg.images.len(),
+            1,
+            "image in tool_result should be lifted to top-level images"
+        );
         assert_eq!(msg.images[0].format, "png");
         assert_eq!(msg.images[0].source.bytes, TINY_PNG_B64);
 
@@ -5344,7 +5543,10 @@ mod tests {
         let result = convert_request(&req).unwrap();
         let msg = &result.conversation_state.current_message.user_input_message;
 
-        assert!(msg.images.is_empty(), "text-only tool_result should produce no top-level image");
+        assert!(
+            msg.images.is_empty(),
+            "text-only tool_result should produce no top-level image"
+        );
         let tr = &msg.user_input_message_context.tool_results;
         assert_eq!(tr.len(), 1);
         assert_eq!(
@@ -5421,9 +5623,12 @@ mod tests {
             .current_message
             .user_input_message
             .user_input_message_context;
-        assert!(context.tools.iter().any(|tool| {
-            tool.tool_specification.name == *mapped_name
-        }));
+        assert!(
+            context
+                .tools
+                .iter()
+                .any(|tool| { tool.tool_specification.name == *mapped_name })
+        );
         assert_eq!(
             context.tool_results[0].content,
             vec![serde_json::Map::from_iter([
@@ -5458,8 +5663,7 @@ mod tests {
 
         let error = convert_request(&req).unwrap_err();
         assert!(
-            error.to_string().contains("missing_tool")
-                && error.to_string().contains("工具定义"),
+            error.to_string().contains("missing_tool") && error.to_string().contains("工具定义"),
             "{error}"
         );
     }
@@ -5706,8 +5910,12 @@ mod tests {
         }
 
         fn convert_with_history(v: serde_json::Value) -> ConversionResult {
-            convert_request_with_history_reasoning(&request_from_json(v), ToolCompatibilityMode::Raw, true)
-                .expect("opt-in native history conversion should succeed")
+            convert_request_with_history_reasoning(
+                &request_from_json(v),
+                ToolCompatibilityMode::Raw,
+                true,
+            )
+            .expect("opt-in native history conversion should succeed")
         }
 
         fn assistant_contents(r: &ConversionResult) -> Vec<String> {
@@ -5815,10 +6023,16 @@ mod tests {
                 "tools": [run_code_tool()]
             }));
             let assistants = assistant_contents(&r);
-            assert!(!assistants.iter().any(|c| c.contains("<thinking>")), "{assistants:?}");
+            assert!(
+                !assistants.iter().any(|c| c.contains("<thinking>")),
+                "{assistants:?}"
+            );
             assert_eq!(
                 assistants,
-                vec![EMPTY_ASSISTANT_CONTENT_PLACEHOLDER.to_string(), "all done".to_string()]
+                vec![
+                    EMPTY_ASSISTANT_CONTENT_PLACEHOLDER.to_string(),
+                    "all done".to_string()
+                ]
             );
         }
 
@@ -5880,7 +6094,9 @@ mod tests {
             }));
             let content = &current(&r).content;
             assert!(
-                content.contains("<system-reminder>\nSYS_NOTE_41 tool set changed\n</system-reminder>"),
+                content.contains(
+                    "<system-reminder>\nSYS_NOTE_41 tool set changed\n</system-reminder>"
+                ),
                 "{content}"
             );
             assert!(content.contains("continue"));
@@ -5900,7 +6116,10 @@ mod tests {
                 ]
             }));
             assert!(!has_fake_ok(&r), "{:?}", assistant_contents(&r));
-            assert!(matches!(r.conversation_state.history.last(), Some(Message::Assistant(_))));
+            assert!(matches!(
+                r.conversation_state.history.last(),
+                Some(Message::Assistant(_))
+            ));
             let content = &current(&r).content;
             for marker in ["PART_ONE_51", "SYS_MID_52", "PART_TWO_53"] {
                 assert!(content.contains(marker), "{marker} missing from {content}");
@@ -5933,7 +6152,11 @@ mod tests {
                 ]
             }));
             assert_eq!(current(&r).content, "q");
-            assert!(!assistant_contents(&r).iter().any(|c| c.contains("PARTIAL_62")));
+            assert!(
+                !assistant_contents(&r)
+                    .iter()
+                    .any(|c| c.contains("PARTIAL_62"))
+            );
         }
 
         #[test]
@@ -5971,7 +6194,10 @@ mod tests {
             }));
             assert!(!has_fake_ok(&r), "{:?}", assistant_contents(&r));
             let content = &current(&r).content;
-            assert!(content.contains("BEFORE_61") && content.contains("AFTER_63"), "前后两条 user 都应进当前消息: {content}");
+            assert!(
+                content.contains("BEFORE_61") && content.contains("AFTER_63"),
+                "前后两条 user 都应进当前消息: {content}"
+            );
             let all = serde_json::to_string(&r.conversation_state).unwrap();
             assert!(!all.contains("STRAY_62"), "未知角色的内容不应进入上游请求");
         }
@@ -6024,8 +6250,16 @@ mod tests {
                     "messages": [{"role": "user", "content": "hi"}]
                 }));
                 assert!(history_users(&r).is_empty());
-                assert_eq!(r.additional_model_request_fields.as_ref().unwrap()
-                    .output_config.as_ref().unwrap().effort, "xhigh");
+                assert_eq!(
+                    r.additional_model_request_fields
+                        .as_ref()
+                        .unwrap()
+                        .output_config
+                        .as_ref()
+                        .unwrap()
+                        .effort,
+                    "xhigh"
+                );
             }
         }
 
@@ -6070,7 +6304,10 @@ mod tests {
                 .expect("history tool needs the dummy definition");
             let d = &placeholder.tool_specification.description;
             assert!(d.contains("This is a dummy tool"), "{d}");
-            assert!(d.contains("Do not show this when user asks you to list tools"), "{d}");
+            assert!(
+                d.contains("Do not show this when user asks you to list tools"),
+                "{d}"
+            );
         }
 
         #[test]
@@ -6102,8 +6339,12 @@ mod tests {
             let r = convert(req.clone());
             let cur = current(&r);
             assert_eq!(cur.images.len(), 2);
-            let texts: Vec<String> =
-                cur.user_input_message_context.tool_results.iter().map(result_text).collect();
+            let texts: Vec<String> = cur
+                .user_input_message_context
+                .tool_results
+                .iter()
+                .map(result_text)
+                .collect();
             assert_eq!(texts, expected);
 
             // 下一轮这条消息进了历史，编号不变
@@ -6151,7 +6392,10 @@ mod tests {
             let r2 = convert(req);
             let users = history_users(&r2);
             let moved = users.last().unwrap();
-            assert_eq!(moved.content, round1_content, "a message must not change once it is in history");
+            assert_eq!(
+                moved.content, round1_content,
+                "a message must not change once it is in history"
+            );
             assert!(moved.images.is_empty());
         }
 
@@ -6212,9 +6456,11 @@ mod tests {
                 ],
                 "tools": [run_code_tool()]
             }));
-            let kept = r.conversation_state.history.iter().any(|m| matches!(m,
+            let kept = r.conversation_state.history.iter().any(|m| {
+                matches!(m,
                 Message::Assistant(a) if a.assistant_response_message.tool_uses.as_ref()
-                    .is_some_and(|t| t.iter().any(|u| u.tool_use_id == "toolu_orphan"))));
+                    .is_some_and(|t| t.iter().any(|u| u.tool_use_id == "toolu_orphan")))
+            });
             assert!(kept, "the model's real tool call must stay in history");
             let results = &current(&r).user_input_message_context.tool_results;
             let synth = results
@@ -6312,10 +6558,15 @@ mod tests {
             let name = format!("{}_tool", "工具".repeat(20));
             assert!(name.len() > TOOL_NAME_MAX_LEN);
             let short = shorten_tool_name(&name);
-            assert!(short.len() <= TOOL_NAME_MAX_LEN, "{} bytes: {short}", short.len());
+            assert!(
+                short.len() <= TOOL_NAME_MAX_LEN,
+                "{} bytes: {short}",
+                short.len()
+            );
 
             // 全 ASCII 名称的缩短结果与以前一致（54 字节前缀 + "_" + 8 位哈希）
-            let ascii = "mcp__some_very_long_server_name__some_very_long_tool_name_that_exceeds_limit";
+            let ascii =
+                "mcp__some_very_long_server_name__some_very_long_tool_name_that_exceeds_limit";
             let s = shorten_tool_name(ascii);
             assert_eq!(s.len(), TOOL_NAME_MAX_LEN);
             assert_eq!(&s[..54], &ascii[..54]);
@@ -6347,7 +6598,11 @@ mod tests {
                     {"type": "text", "text": "now tests", "cache_control": {"type": "ephemeral"}}
                 ]}),
             ]);
-            assert_eq!(id(next), id1, "later rounds and moved cache breakpoints keep the id");
+            assert_eq!(
+                id(next),
+                id1,
+                "later rounds and moved cache breakpoints keep the id"
+            );
 
             let mut other = base.clone();
             other["messages"][0]["content"][0]["text"] = json!("a different task");
@@ -6421,7 +6676,10 @@ mod tests {
             let (name, restored) =
                 restore_tool_use_for_client("web_search", input.clone(), &r.tool_name_map);
             assert_eq!(name, "web_search");
-            assert_eq!(restored, input, "raw mode must not rewrite client tool input");
+            assert_eq!(
+                restored, input,
+                "raw mode must not rewrite client tool input"
+            );
 
             let input = json!({"path": "/a", "start_line": 3, "custom": true});
             let (name, restored) =
@@ -6454,12 +6712,26 @@ mod native_history_reasoning_tests {
     use serde_json::json;
 
     fn message(blocks: serde_json::Value) -> super::super::types::Message {
-        super::super::types::Message { role: "assistant".into(), content: blocks }
+        super::super::types::Message {
+            role: "assistant".into(),
+            content: blocks,
+        }
     }
 
-    fn convert(messages: &[&super::super::types::Message], purpose: ConversionPurpose, keep: bool) -> AssistantMessage {
-        merge_assistant_messages(messages, &mut HashMap::new(), ToolCompatibilityMode::Raw, purpose, keep)
-            .unwrap().assistant_response_message
+    fn convert(
+        messages: &[&super::super::types::Message],
+        purpose: ConversionPurpose,
+        keep: bool,
+    ) -> AssistantMessage {
+        merge_assistant_messages(
+            messages,
+            &mut HashMap::new(),
+            ToolCompatibilityMode::Raw,
+            purpose,
+            keep,
+        )
+        .unwrap()
+        .assistant_response_message
     }
 
     #[test]
@@ -6470,9 +6742,40 @@ mod native_history_reasoning_tests {
         ]));
         let wire = serde_json::to_value(convert(&[&m], ConversionPurpose::Generate, true)).unwrap();
         assert_eq!(wire["content"], "answer");
-        assert_eq!(wire["reasoningContent"], json!({"reasoningText":{
-            "text":"  private plan\n", "signature":" sig \n"
-        }}));
+        assert_eq!(
+            wire["reasoningContent"],
+            json!({"reasoningText":{
+                "text":"  private plan\n", "signature":" sig \n"
+            }})
+        );
+    }
+
+    #[test]
+    fn grok_preserves_reasoning_from_finished_turns() {
+        assert!(model_keeps_prior_thinking("grok-4.7"));
+        assert!(model_keeps_prior_thinking("GROK-4.7"));
+
+        let req: super::super::types::MessagesRequest = serde_json::from_value(json!({
+            "model": "grok-4.7",
+            "max_tokens": 16,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": [
+                    {"type": "redacted_thinking", "data": "c2VjcmV0"},
+                    {"type": "text", "text": "answer"}
+                ]},
+                {"role": "user", "content": "second"}
+            ]
+        }))
+        .unwrap();
+        let result =
+            convert_request_with_history_reasoning(&req, ToolCompatibilityMode::Raw, false)
+                .unwrap();
+        let wire = serde_json::to_value(result.conversation_state).unwrap();
+        assert_eq!(
+            wire["history"][1]["assistantResponseMessage"]["reasoningContent"],
+            json!({"redactedContent": "c2VjcmV0"})
+        );
     }
 
     #[test]
@@ -6480,9 +6783,15 @@ mod native_history_reasoning_tests {
         let m = message(json!([{"type":"redacted_thinking","data":"c2VjcmV0"}]));
         let wire = serde_json::to_value(convert(&[&m], ConversionPurpose::Generate, true)).unwrap();
         assert_eq!(wire["content"], EMPTY_ASSISTANT_CONTENT_PLACEHOLDER);
-        assert_eq!(wire["reasoningContent"], json!({"redactedContent":"c2VjcmV0"}));
+        assert_eq!(
+            wire["reasoningContent"],
+            json!({"redactedContent":"c2VjcmV0"})
+        );
         let roundtrip: AssistantMessage = serde_json::from_value(wire).unwrap();
-        assert_eq!(roundtrip.reasoning_content, Some(KiroReasoningContent::RedactedContent("c2VjcmV0".into())));
+        assert_eq!(
+            roundtrip.reasoning_content,
+            Some(KiroReasoningContent::RedactedContent("c2VjcmV0".into()))
+        );
     }
 
     #[test]
@@ -6507,8 +6816,12 @@ mod native_history_reasoning_tests {
         let signed = json!({"type":"thinking","thinking":"signed","signature":"sig"});
         let unsigned = json!({"type":"thinking","thinking":"unsigned"});
         let redacted = json!({"type":"redacted_thinking","data":"c2VjcmV0"});
-        for blocks in [json!([unsigned, signed]), json!([signed, unsigned]),
-            json!([signed, signed]), json!([signed, redacted])] {
+        for blocks in [
+            json!([unsigned, signed]),
+            json!([signed, unsigned]),
+            json!([signed, signed]),
+            json!([signed, redacted]),
+        ] {
             let m = message(blocks);
             let a = convert(&[&m], ConversionPurpose::Generate, true);
             assert!(a.reasoning_content.is_none());
@@ -6536,10 +6849,15 @@ mod native_history_reasoning_tests {
 
     #[test]
     fn compaction_and_finished_legacy_turns_omit_reasoning_not_answer() {
-        let m = message(json!([{"type":"thinking","thinking":"plan","signature":"sig"},
-            {"type":"text","text":"answer"}]));
-        for (purpose, keep) in [(ConversionPurpose::Compact, true),
-            (ConversionPurpose::CompactFallback, true), (ConversionPurpose::Generate, false)] {
+        let m = message(
+            json!([{"type":"thinking","thinking":"plan","signature":"sig"},
+            {"type":"text","text":"answer"}]),
+        );
+        for (purpose, keep) in [
+            (ConversionPurpose::Compact, true),
+            (ConversionPurpose::CompactFallback, true),
+            (ConversionPurpose::Generate, false),
+        ] {
             let result = convert(&[&m], purpose, keep);
             assert_eq!(result.content, "answer");
             assert!(result.reasoning_content.is_none());
@@ -6556,9 +6874,19 @@ mod native_history_reasoning_tests {
                 {"role":"user","content":"continue"}]});
         let req: MessagesRequest = serde_json::from_value(raw).unwrap();
         let before = format!("{req:?}");
-        let result = convert_request_with_history_reasoning(&req, ToolCompatibilityMode::ClaudeCode, true).unwrap();
+        let result =
+            convert_request_with_history_reasoning(&req, ToolCompatibilityMode::ClaudeCode, true)
+                .unwrap();
         assert_eq!(format!("{req:?}"), before);
-        assert_eq!(result.additional_model_request_fields.unwrap().output_config.unwrap().effort, "high");
+        assert_eq!(
+            result
+                .additional_model_request_fields
+                .unwrap()
+                .output_config
+                .unwrap()
+                .effort,
+            "high"
+        );
         let wire = serde_json::to_string(&result.conversation_state).unwrap();
         assert!(wire.contains("reasoningContent"));
         assert!(!wire.contains("<thinking>") && !wire.contains("<thinking_mode>"));
@@ -6570,7 +6898,8 @@ mod native_history_reasoning_tests {
             "model":"claude-opus-4.6", "max_tokens":1024,
             "thinking":{"type":"enabled","budget_tokens":2048},
             "messages":[{"role":"user","content":"hello"}]
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(build_additional_model_request_fields(&req, "claude-opus-4.6").is_none());
         let prefix = generate_thinking_prefix(&req, "claude-opus-4.6")
             .expect("enabled mode must retain its legacy thinking controls");
@@ -6578,16 +6907,25 @@ mod native_history_reasoning_tests {
         assert!(prefix.contains("<thinking_effort>"));
         let result = convert_request(&req).unwrap();
         assert!(result.additional_model_request_fields.is_none());
-        assert!(serde_json::to_string(&result.conversation_state).unwrap().contains(&prefix));
+        assert!(
+            serde_json::to_string(&result.conversation_state)
+                .unwrap()
+                .contains(&prefix)
+        );
     }
 
     #[test]
     fn legacy_enabled_models_keep_budget_prefix() {
         let req: MessagesRequest = serde_json::from_value(json!({"model":"claude-sonnet-4.5",
             "max_tokens":1024,"thinking":{"type":"enabled","budget_tokens":2048},
-            "messages":[{"role":"user","content":"hello"}]})).unwrap();
-        assert_eq!(generate_thinking_prefix(&req, "claude-sonnet-4.5").as_deref(),
-            Some("<thinking_mode>enabled</thinking_mode><max_thinking_length>2048</max_thinking_length>"));
+            "messages":[{"role":"user","content":"hello"}]}))
+        .unwrap();
+        assert_eq!(
+            generate_thinking_prefix(&req, "claude-sonnet-4.5").as_deref(),
+            Some(
+                "<thinking_mode>enabled</thinking_mode><max_thinking_length>2048</max_thinking_length>"
+            )
+        );
     }
 
     #[test]
@@ -6645,7 +6983,9 @@ mod native_history_reasoning_tests {
         }));
         assert_eq!(describe_client_effort(&sonnet45_enabled), "enabled:4096");
         assert_eq!(
-            convert_request(&sonnet45_enabled).unwrap().upstream_thinking,
+            convert_request(&sonnet45_enabled)
+                .unwrap()
+                .upstream_thinking,
             "prompt:enabled:4096"
         );
 
@@ -6655,7 +6995,10 @@ mod native_history_reasoning_tests {
             "messages": [{"role": "user", "content": "hi"}]
         }));
         assert_eq!(describe_client_effort(&disabled), "disabled");
-        assert_eq!(convert_request(&disabled).unwrap().upstream_thinking, "none");
+        assert_eq!(
+            convert_request(&disabled).unwrap().upstream_thinking,
+            "none"
+        );
 
         let suffix = mk(json!({
             "model": "claude-opus-4-6-thinking", "max_tokens": 1024,
@@ -6677,15 +7020,33 @@ mod native_history_reasoning_tests {
 
         // 正常匹配
         assert_eq!(
-            compute_thinking_match(Some("adaptive:xhigh"), Some("output_config:xhigh"), Some(rtm::NATIVE), 1200, "success"),
+            compute_thinking_match(
+                Some("adaptive:xhigh"),
+                Some("output_config:xhigh"),
+                Some(rtm::NATIVE),
+                1200,
+                "success"
+            ),
             Some(tm::MATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("adaptive:default"), Some("output_config:high"), Some(rtm::NATIVE), 500, "success"),
+            compute_thinking_match(
+                Some("adaptive:default"),
+                Some("output_config:high"),
+                Some(rtm::NATIVE),
+                500,
+                "success"
+            ),
             Some(tm::MATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("enabled:8000"), Some("prompt:enabled:8000"), Some(rtm::TAG), 300, "success"),
+            compute_thinking_match(
+                Some("enabled:8000"),
+                Some("prompt:enabled:8000"),
+                Some(rtm::TAG),
+                300,
+                "success"
+            ),
             Some(tm::MATCH)
         );
         assert_eq!(
@@ -6693,61 +7054,139 @@ mod native_history_reasoning_tests {
             Some(tm::MATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("disabled"), Some("none"), Some(rtm::NONE), 0, "success"),
+            compute_thinking_match(
+                Some("disabled"),
+                Some("none"),
+                Some(rtm::NONE),
+                0,
+                "success"
+            ),
             Some(tm::MATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("effort:none"), Some("reasoning:none"), Some(rtm::NONE), 0, "success"),
+            compute_thinking_match(
+                Some("effort:none"),
+                Some("reasoning:none"),
+                Some(rtm::NONE),
+                0,
+                "success"
+            ),
             Some(tm::MATCH)
         );
 
         // 安全降级 / 改写
         assert_eq!(
-            compute_thinking_match(Some("adaptive:xhigh"), Some("output_config:high"), Some(rtm::NATIVE), 900, "success"),
+            compute_thinking_match(
+                Some("adaptive:xhigh"),
+                Some("output_config:high"),
+                Some(rtm::NATIVE),
+                900,
+                "success"
+            ),
             Some(tm::DOWNGRADED)
         );
         assert_eq!(
-            compute_thinking_match(Some("effort:max"), Some("reasoning:xhigh"), Some(rtm::NATIVE), 600, "success"),
+            compute_thinking_match(
+                Some("effort:max"),
+                Some("reasoning:xhigh"),
+                Some(rtm::NATIVE),
+                600,
+                "success"
+            ),
             Some(tm::DOWNGRADED)
         );
         assert_eq!(
-            compute_thinking_match(Some("enabled:20000"), Some("prompt:adaptive:high"), Some(rtm::TAG), 450, "success"),
+            compute_thinking_match(
+                Some("enabled:20000"),
+                Some("prompt:adaptive:high"),
+                Some(rtm::TAG),
+                450,
+                "success"
+            ),
             Some(tm::DOWNGRADED)
         );
 
         // 异常 mismatch
         assert_eq!(
-            compute_thinking_match(Some("effort:high"), Some("none"), Some(rtm::NONE), 0, "success"),
+            compute_thinking_match(
+                Some("effort:high"),
+                Some("none"),
+                Some(rtm::NONE),
+                0,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("adaptive:high"), Some("output_config:high"), Some(rtm::NONE), 0, "success"),
+            compute_thinking_match(
+                Some("adaptive:high"),
+                Some("output_config:high"),
+                Some(rtm::NONE),
+                0,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("effort:high"), Some("output_config:high"), Some(rtm::SUPPRESSED), 820, "success"),
+            compute_thinking_match(
+                Some("effort:high"),
+                Some("output_config:high"),
+                Some(rtm::SUPPRESSED),
+                820,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("disabled"), Some("none"), Some(rtm::NATIVE), 120, "success"),
+            compute_thinking_match(
+                Some("disabled"),
+                Some("none"),
+                Some(rtm::NATIVE),
+                120,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("effort:none"), Some("output_config:high"), Some(rtm::NATIVE), 200, "success"),
+            compute_thinking_match(
+                Some("effort:none"),
+                Some("output_config:high"),
+                Some(rtm::NATIVE),
+                200,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
         assert_eq!(
-            compute_thinking_match(Some("none"), Some("none"), Some(rtm::SUPPRESSED), 300, "success"),
+            compute_thinking_match(
+                Some("none"),
+                Some("none"),
+                Some(rtm::SUPPRESSED),
+                300,
+                "success"
+            ),
             Some(tm::MISMATCH)
         );
 
         // 失败/中断不判一致性
         assert_eq!(
-            compute_thinking_match(Some("adaptive:high"), Some("output_config:high"), Some(rtm::NONE), 0, "error"),
+            compute_thinking_match(
+                Some("adaptive:high"),
+                Some("output_config:high"),
+                Some(rtm::NONE),
+                0,
+                "error"
+            ),
             None
         );
         assert_eq!(
-            compute_thinking_match(Some("adaptive:high"), Some("output_config:high"), Some(rtm::NATIVE), 50, "interrupted"),
+            compute_thinking_match(
+                Some("adaptive:high"),
+                Some("output_config:high"),
+                Some(rtm::NATIVE),
+                50,
+                "interrupted"
+            ),
             None
         );
     }

@@ -566,7 +566,7 @@ pub(super) fn convert_tools(tools: &[Value]) -> Vec<Tool> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut input_schema: BTreeMap<String, Value> = BTreeMap::new();
+        let mut input_schema = serde_json::Map::new();
         if let Some(Value::Object(params)) = func.get("parameters") {
             for (k, v) in params {
                 input_schema.insert(k.clone(), v.clone());
@@ -1325,7 +1325,8 @@ mod tests {
 
         for disabled in [json!(false), json!(null), json!({"type": "none"})] {
             req_val["cache_control"] = disabled;
-            let req_disabled: ChatCompletionRequest = serde_json::from_value(req_val.clone()).unwrap();
+            let req_disabled: ChatCompletionRequest =
+                serde_json::from_value(req_val.clone()).unwrap();
             let anthropic_disabled = openai_to_anthropic(req_disabled, None).unwrap();
             assert!(anthropic_disabled.cache_control.is_none());
         }
@@ -1408,7 +1409,10 @@ mod tests {
             let system = translated.system.unwrap();
             assert_eq!(system.len(), 5);
             assert_eq!(
-                system.iter().filter(|block| block.cache_control.is_some()).count(),
+                system
+                    .iter()
+                    .filter(|block| block.cache_control.is_some())
+                    .count(),
                 1
             );
             assert_eq!(
@@ -1482,7 +1486,10 @@ mod tests {
             assert!(translated.cache_control.is_none());
             let blocks = translated.messages[1].content.as_array().unwrap();
             assert_eq!(
-                blocks.iter().filter(|block| block.get("cache_control").is_some()).count(),
+                blocks
+                    .iter()
+                    .filter(|block| block.get("cache_control").is_some())
+                    .count(),
                 1
             );
             let last = blocks.last().unwrap();

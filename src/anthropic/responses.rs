@@ -30,7 +30,7 @@
 //! 翻译成 Responses SSE；显式 WebSearch 仍由现有 agentic loop 整轮缓冲。
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     convert::Infallible,
 };
 
@@ -250,7 +250,12 @@ pub async fn post_responses(
     };
 
     // 2. 复用 Anthropic 全链路。流式请求会得到标准 Anthropic SSE。
-    let inner = post_messages(State(state.clone()), Extension(key_ctx), Json(anthropic_req)).await;
+    let inner = post_messages(
+        State(state.clone()),
+        Extension(key_ctx),
+        Json(anthropic_req),
+    )
+    .await;
 
     // 把内层 Anthropic 响应上的自定义响应头透传到 Responses 响应。
     let mut configured_names = state
@@ -575,7 +580,7 @@ fn convert_responses_tools(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let mut input_schema: BTreeMap<String, Value> = BTreeMap::new();
+                let mut input_schema = serde_json::Map::new();
                 if let Some(Value::Object(params)) = func.get("parameters") {
                     for (k, v) in params {
                         input_schema.insert(k.clone(), v.clone());
@@ -625,7 +630,7 @@ fn convert_responses_tools(
                             .push_str(&format!("\n\nInput format ({syntax} grammar):\n{def}"));
                     }
                 }
-                let mut input_schema: BTreeMap<String, Value> = BTreeMap::new();
+                let mut input_schema = serde_json::Map::new();
                 input_schema.insert("type".to_string(), json!("object"));
                 input_schema.insert(
                     "properties".to_string(),

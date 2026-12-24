@@ -9,20 +9,39 @@ use serde_json::{Map, Value};
 use super::endpoint::RequestContext;
 
 pub const CREATE_RESPONSE_FEATURE_KEY: &str =
-    "8242f5d7e30681efcb3046cf677e712257ffaa3cb8f90f45701092a3b34f5fe9";
+    "8242f5d7e306898aef7ec21ccbe97fd8e9150efbe8f093b12c8dc8b7d46fb604";
+pub const CREATE_RESPONSE_AUXILIARY_FEATURE_KEY: &str =
+    "d569f7177d4ed245e41336ec6eb9bdd58d6fb56e4c4701f71ea809c9b8ffaa8e";
 
-pub fn feature_configuration_url(host: &str, version: &str) -> String {
-    format!(
-        "https://{host}/featureConfiguration?origin=AI_EDITOR&version={}",
-        urlencoding::encode(version)
-    )
+pub const KIRO_AGENT_VERSION: &str = "0.66.172";
+
+pub fn feature_configuration_url(host: &str) -> String {
+    format!("https://{host}/")
+}
+
+pub fn feature_configuration_body(version: &str, profile_arn: Option<&str>) -> String {
+    let mut body = Map::new();
+    body.insert("origin".into(), Value::String("AI_EDITOR".into()));
+    body.insert("version".into(), Value::String(version.into()));
+    if let Some(profile_arn) = profile_arn {
+        body.insert("profileArn".into(), Value::String(profile_arn.into()));
+    }
+    Value::Object(body).to_string()
+}
+
+pub fn response_user_agent(version: &str, machine_id: &str) -> String {
+    format!("KiroIDE {version} {machine_id} KAS/{KIRO_AGENT_VERSION} acp-client/kiro-ide")
 }
 
 pub fn create_response_enabled(value: &Value) -> bool {
     match value {
         Value::Object(object) => object.iter().any(|(key, value)| {
-            (key == CREATE_RESPONSE_FEATURE_KEY
-                && value.as_str().is_some_and(|value| value == "create_response"))
+            (matches!(
+                key.as_str(),
+                CREATE_RESPONSE_FEATURE_KEY | CREATE_RESPONSE_AUXILIARY_FEATURE_KEY
+            ) && value
+                .as_str()
+                .is_some_and(|value| value == "create_response"))
                 || create_response_enabled(value)
         }),
         Value::Array(values) => values.iter().any(create_response_enabled),
@@ -37,13 +56,32 @@ pub fn request_url(host: &str) -> String {
 fn tool_result_output(content: &[Value]) -> String {
     content
         .iter()
-        .filter_map(|block| {
-            block.get("text").and_then(Value::as_str).map(str::to_owned).or_else(|| {
-                block.get("json").map(|value| value.to_string())
-            })
-        })
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn document_content(document: &Value) -> Option<Value> {
+    let extension = document.get("format")?.as_str()?.to_ascii_lowercase();
+    let mime = match extension.as_str() {
+        "pdf" => "application/pdf",
+        "csv" => "text/csv",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "html" => "text/html",
+        "txt" => "text/plain",
+        "md" => "text/markdown",
+        _ => "application/octet-stream",
+    };
+    let bytes = document.pointer("/source/bytes")?.as_str()?;
+    let name = document.get("name")?.as_str()?;
+    Some(serde_json::json!({
+        "type": "input_file",
+        "filename": format!("{name}.{extension}"),
+        "file_data": format!("data:{mime};base64,{bytes}"),
+    }))
 }
 
 fn append_user_items(message: &Value, input: &mut Vec<Value>) {
@@ -66,8 +104,18 @@ fn append_user_items(message: &Value, input: &mut Vec<Value>) {
         }
     }
 
-    let text = user.get("content").and_then(Value::as_str).unwrap_or_default();
-    let has_images = user.get("images").and_then(Value::as_array).is_some_and(|images| !images.is_empty());
+    let text = user
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let has_images = user
+        .get("images")
+        .and_then(Value::as_array)
+        .is_some_and(|images| !images.is_empty());
+    let has_documents = user
+        .get("documents")
+        .and_then(Value::as_array)
+        .is_some_and(|documents| !documents.is_empty());
     let mut content = Vec::new();
     if !text.is_empty() {
         content.push(serde_json::json!({"type": "input_text", "text": text}));
@@ -86,8 +134,11 @@ fn append_user_items(message: &Value, input: &mut Vec<Value>) {
             }));
         }
     }
+    if let Some(documents) = user.get("documents").and_then(Value::as_array) {
+        content.extend(documents.iter().filter_map(document_content));
+    }
     if !content.is_empty() {
-        let content = if !has_images && content.len() == 1 {
+        let content = if !has_images && !has_documents && content.len() == 1 {
             Value::String(text.to_string())
         } else {
             Value::Array(content)
@@ -107,7 +158,11 @@ fn append_assistant_items(message: &Value, input: &mut Vec<Value>) {
             "encrypted_content": reasoning.to_string(),
         }));
     }
-    if let Some(content) = assistant.get("content").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+    if let Some(content) = assistant
+        .get("content")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
         input.push(serde_json::json!({"role": "assistant", "content": content}));
     }
     if let Some(tools) = assistant.get("toolUses").and_then(Value::as_array) {
@@ -118,8 +173,14 @@ fn append_assistant_items(message: &Value, input: &mut Vec<Value>) {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            let input_value = tool.get("input").cloned().unwrap_or_else(|| serde_json::json!({}));
-            let arguments = input_value.as_str().map(str::to_owned).unwrap_or_else(|| input_value.to_string());
+            let input_value = tool
+                .get("input")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let arguments = input_value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| input_value.to_string());
             input.push(serde_json::json!({
                 "type": "function_call",
                 "call_id": call_id,
@@ -173,7 +234,9 @@ fn response_reasoning(fields: Option<&Value>) -> Option<Value> {
 
 pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<String> {
     let value: Value = serde_json::from_str(body).context("解析 conversationState 失败")?;
-    let state = value.get("conversationState").context("缺少 conversationState")?;
+    let state = value
+        .get("conversationState")
+        .context("缺少 conversationState")?;
     let current = state.get("currentMessage").context("缺少 currentMessage")?;
     let model = current
         .pointer("/userInputMessage/modelId")
@@ -191,7 +254,10 @@ pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<S
     let mut request = Map::new();
     request.insert("model".into(), Value::String(model.to_string()));
     request.insert("input".into(), Value::Array(input));
-    if let Some(system) = state.get("systemPrompt") {
+    if let Some(system) = value
+        .get("systemPrompt")
+        .or_else(|| state.get("systemPrompt"))
+    {
         request.insert("instructions".into(), system.clone());
     }
     if let Some(tools) = response_tools(state) {
@@ -204,15 +270,24 @@ pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<S
     }
 
     let mut metadata = Map::new();
+    let agent_mode = value
+        .get("agentMode")
+        .or_else(|| state.get("agentMode"))
+        .and_then(Value::as_str)
+        .unwrap_or("default-v2");
+    let mode_identifier = value
+        .get("modeIdentifier")
+        .and_then(Value::as_str)
+        .unwrap_or(agent_mode);
+    metadata.insert("kiro:agent_mode".into(), Value::String(agent_mode.into()));
+    metadata.insert(
+        "kiro:mode_identifier".into(),
+        Value::String(mode_identifier.into()),
+    );
     if let Some(mode) = state.get("agentTaskType").and_then(Value::as_str) {
         if mode == "spectask" {
             metadata.insert("kiro:agent_task_type".into(), Value::String(mode.into()));
         }
-    }
-    if let Some(mode) = state.get("agentMode").and_then(Value::as_str) {
-        metadata.insert("kiro:agent_mode".into(), Value::String(mode.into()));
-    } else {
-        metadata.insert("kiro:agent_mode".into(), Value::String("vibe".into()));
     }
     for (source, target) in [
         ("conversationId", "kiro:conversation_id"),
@@ -238,20 +313,24 @@ pub fn decorate_request(
 ) -> reqwest::RequestBuilder {
     let version = super::kiro_version::effective(&ctx.config.kiro_version);
     let mut request = request
-        .header("Authorization", format!("Bearer {}", ctx.token))
         .header("x-amzn-kiro-origin", "AI_EDITOR")
-        .header("x-amzn-codewhisperer-optout", "true")
-        .header(
-            "user-agent",
-            format!("KiroIDE-{version}-{}-KAS/0.66.89 acp-client/kiro-ide", ctx.machine_id),
-        )
-        .header(
-            "x-kiro-attempt",
-            format!("{};max={}", ctx.attempt, ctx.max_attempts),
-        );
+        .header("x-amzn-codewhisperer-optout", "false")
+        .header("Authorization", format!("Bearer {}", ctx.token));
     if let Some(arn) = ctx.credentials.streaming_profile_arn() {
         request = request.header("x-amzn-kiro-profile", arn);
     }
+    request = request
+        .header("user-agent", response_user_agent(&version, ctx.machine_id))
+        .header(
+            "x-amzn-kiro-attempt",
+            format!(
+                "{};max={}",
+                ctx.attempt,
+                ctx.max_attempts + ctx.attempt.saturating_sub(1)
+            ),
+        )
+        .header("x-amzn-kiro-fallback", "0;max=0")
+        .header("content-length", ctx.body_len);
     if let Some(token_type) = ctx.credentials.ide_token_type_header() {
         request = request.header("TokenType", token_type);
     }
@@ -265,7 +344,10 @@ pub fn normalize_error_body(body: &str) -> String {
     let Some(error) = value.get("error") else {
         return body.to_string();
     };
-    let message = error.get("message").and_then(Value::as_str).unwrap_or("Upstream request failed");
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Upstream request failed");
     let code = error
         .get("code")
         .or_else(|| error.get("type"))
@@ -277,7 +359,11 @@ pub fn normalize_error_body(body: &str) -> String {
         "context_length_exceeded" => "CONTENT_LENGTH_EXCEEDS_THRESHOLD".to_string(),
         "model_not_found" => "INVALID_MODEL_ID".to_string(),
         "credit_balance_exhausted" => "OVERAGE_REQUEST_LIMIT_EXCEEDED".to_string(),
-        other => other.strip_prefix("kiro:").unwrap_or(other).replace('-', "_").to_ascii_uppercase(),
+        other => other
+            .strip_prefix("kiro:")
+            .unwrap_or(other)
+            .replace('-', "_")
+            .to_ascii_uppercase(),
     };
     let mut output = serde_json::json!({"message": message, "reason": reason});
     if let Some(retry_after) = value.get("retryAfterMilliseconds") {
@@ -357,22 +443,31 @@ impl ResponseStreamState {
 
     fn close_tools(&mut self) {
         while let Some(call_id) = self.open_tools.pop_front() {
-            self.push("toolUseEvent", serde_json::json!({
-                "toolUseId": call_id,
-                "name": "",
-                "input": "",
-                "stop": true,
-            }));
+            self.push(
+                "toolUseEvent",
+                serde_json::json!({
+                    "toolUseId": call_id,
+                    "name": "",
+                    "input": "",
+                    "stop": true,
+                }),
+            );
         }
         self.argument_deltas.clear();
     }
 
     fn process(&mut self, value: Value) {
-        let event_type = value.get("type").and_then(Value::as_str).unwrap_or_default();
+        let event_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         match event_type {
             "response.output_text.delta" => {
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                    self.push("assistantResponseEvent", serde_json::json!({"content": delta}));
+                    self.push(
+                        "assistantResponseEvent",
+                        serde_json::json!({"content": delta}),
+                    );
                 }
             }
             "response.reasoning_text.delta" | "response.reasoning.delta" => {
@@ -384,7 +479,10 @@ impl ResponseStreamState {
                 self.refusal_delta = true;
                 if let Some(delta) = value.get("delta").and_then(Value::as_str) {
                     self.refusal.push_str(delta);
-                    self.push("assistantResponseEvent", serde_json::json!({"content": delta}));
+                    self.push(
+                        "assistantResponseEvent",
+                        serde_json::json!({"content": delta}),
+                    );
                 }
             }
             "response.refusal.done" => {
@@ -393,7 +491,10 @@ impl ResponseStreamState {
                         self.refusal = refusal.to_string();
                     }
                     if !self.refusal_delta {
-                        self.push("assistantResponseEvent", serde_json::json!({"content": refusal}));
+                        self.push(
+                            "assistantResponseEvent",
+                            serde_json::json!({"content": refusal}),
+                        );
                     }
                 }
             }
@@ -412,49 +513,70 @@ impl ResponseStreamState {
                     return;
                 }
                 self.open_tools.push_back(call_id.clone());
-                self.push("toolUseEvent", serde_json::json!({
-                    "toolUseId": call_id,
-                    "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
-                    "input": item.get("arguments").and_then(Value::as_str).unwrap_or_default(),
-                    "stop": false,
-                }));
+                self.push(
+                    "toolUseEvent",
+                    serde_json::json!({
+                        "toolUseId": call_id,
+                        "name": item.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        "input": item.get("arguments").and_then(Value::as_str).unwrap_or_default(),
+                        "stop": false,
+                    }),
+                );
             }
             "response.function_call_arguments.delta" => {
-                let Some(call_id) = value.get("call_id").or_else(|| value.get("item_id")).and_then(Value::as_str) else {
+                let Some(call_id) = value
+                    .get("call_id")
+                    .or_else(|| value.get("item_id"))
+                    .and_then(Value::as_str)
+                else {
                     return;
                 };
                 self.argument_deltas.insert(call_id.to_string());
-                self.push("toolUseEvent", serde_json::json!({
-                    "toolUseId": call_id,
-                    "name": "",
-                    "input": value.get("delta").and_then(Value::as_str).unwrap_or_default(),
-                    "stop": false,
-                }));
-            }
-            "response.function_call_arguments.done" => {
-                if let Some(call_id) = value.get("call_id").or_else(|| value.get("item_id")).and_then(Value::as_str) {
-                    self.open_tools.retain(|open| open != call_id);
-                    self.argument_deltas.remove(call_id);
-                    self.push("toolUseEvent", serde_json::json!({
+                self.push(
+                    "toolUseEvent",
+                    serde_json::json!({
                         "toolUseId": call_id,
                         "name": "",
-                        "input": "",
-                        "stop": true,
-                    }));
+                        "input": value.get("delta").and_then(Value::as_str).unwrap_or_default(),
+                        "stop": false,
+                    }),
+                );
+            }
+            "response.function_call_arguments.done" => {
+                if let Some(call_id) = value
+                    .get("call_id")
+                    .or_else(|| value.get("item_id"))
+                    .and_then(Value::as_str)
+                {
+                    self.open_tools.retain(|open| open != call_id);
+                    self.argument_deltas.remove(call_id);
+                    self.push(
+                        "toolUseEvent",
+                        serde_json::json!({
+                            "toolUseId": call_id,
+                            "name": "",
+                            "input": "",
+                            "stop": true,
+                        }),
+                    );
                 }
             }
             "response.output_item.done" => {
                 let item = value.get("item").cloned().unwrap_or(Value::Null);
                 match item.get("type").and_then(Value::as_str) {
                     Some("reasoning") => {
-                        let Some(envelope) = item.get("encrypted_content").and_then(Value::as_str) else {
+                        let Some(envelope) = item.get("encrypted_content").and_then(Value::as_str)
+                        else {
                             return;
                         };
                         let Ok(envelope) = serde_json::from_str::<Value>(envelope) else {
                             return;
                         };
                         if let Some(content) = envelope.get("redactedContent") {
-                            self.push("reasoningContentEvent", serde_json::json!({"redactedContent": content}));
+                            self.push(
+                                "reasoningContentEvent",
+                                serde_json::json!({"redactedContent": content}),
+                            );
                         } else if let Some(reasoning) = envelope.get("reasoningText") {
                             self.push("reasoningContentEvent", serde_json::json!({
                                 "text": reasoning.get("text").cloned().unwrap_or(Value::Null),
@@ -463,7 +585,11 @@ impl ResponseStreamState {
                         }
                     }
                     Some("function_call") => {
-                        let Some(call_id) = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str) else {
+                        let Some(call_id) = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                        else {
                             return;
                         };
                         if !self.open_tools.contains(&call_id.to_string()) {
@@ -487,11 +613,17 @@ impl ResponseStreamState {
                 let incomplete_reason = response
                     .pointer("/incomplete_details/reason")
                     .and_then(Value::as_str)
-                    .or_else(|| (event_type == "response.incomplete").then(|| response.get("status").and_then(Value::as_str)).flatten());
+                    .or_else(|| {
+                        (event_type == "response.incomplete")
+                            .then(|| response.get("status").and_then(Value::as_str))
+                            .flatten()
+                    });
                 let mut stop_reason = match incomplete_reason {
                     Some("max_output_tokens") => "MAX_TOKENS",
                     Some("content_filter") => "CONTENT_FILTERED",
-                    Some("compaction_required_for_model_handoff") => "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF",
+                    Some("compaction_required_for_model_handoff") => {
+                        "COMPACTION_REQUIRED_FOR_MODEL_HANDOFF"
+                    }
                     _ => "END_TURN",
                 };
                 if !self.refusal.is_empty() {
@@ -503,8 +635,14 @@ impl ResponseStreamState {
                     token_usage.insert("outputTokens".into(), Value::from(output));
                 }
                 if let Some(input) = usage.get("input_tokens").and_then(Value::as_i64) {
-                    let cached = usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_i64).unwrap_or(0);
-                    token_usage.insert("uncachedInputTokens".into(), Value::from((input - cached).max(0)));
+                    let cached = usage
+                        .pointer("/input_tokens_details/cached_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    token_usage.insert(
+                        "uncachedInputTokens".into(),
+                        Value::from((input - cached).max(0)),
+                    );
                     token_usage.insert("cacheReadInputTokens".into(), Value::from(cached));
                 }
                 let mut metadata = serde_json::json!({"stopReason": stop_reason});
@@ -517,8 +655,14 @@ impl ResponseStreamState {
                     metadata["tokenUsage"] = Value::Object(token_usage);
                 }
                 self.push("metadataEvent", metadata);
-                if let Some(percentage) = usage.get("kiro:context_usage_percentage").and_then(Value::as_f64) {
-                    self.push("contextUsageEvent", serde_json::json!({"contextUsagePercentage": percentage}));
+                if let Some(percentage) = usage
+                    .get("kiro:context_usage_percentage")
+                    .and_then(Value::as_f64)
+                {
+                    self.push(
+                        "contextUsageEvent",
+                        serde_json::json!({"contextUsagePercentage": percentage}),
+                    );
                 }
                 if let Some(credits) = usage.get("kiro:credits") {
                     self.push("meteringEvent", serde_json::json!({
@@ -530,8 +674,15 @@ impl ResponseStreamState {
             }
             "error" | "response.failed" => {
                 let error = value.get("error").unwrap_or(&value);
-                let message = error.get("message").and_then(Value::as_str).unwrap_or("Upstream response failed");
-                let code = error.get("code").or_else(|| error.get("type")).and_then(Value::as_str).unwrap_or("UpstreamError");
+                let message = error
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Upstream response failed");
+                let code = error
+                    .get("code")
+                    .or_else(|| error.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("UpstreamError");
                 self.output.push_back(encode_error(code, message));
             }
             _ => {}
@@ -581,7 +732,10 @@ pub fn response_to_event_stream(response: reqwest::Response) -> reqwest::Respons
     let state = ResponseStreamState::new(response);
     let stream = futures::stream::try_unfold(state, |mut state| async move {
         loop {
-            if let Some(chunk) = state.next_chunk().map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))? {
+            if let Some(chunk) = state
+                .next_chunk()
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+            {
                 return Ok(Some((chunk, state)));
             }
             if state.finished {
@@ -590,12 +744,18 @@ pub fn response_to_event_stream(response: reqwest::Response) -> reqwest::Respons
             match state.stream.next().await {
                 Some(Ok(chunk)) => state.buffer.extend_from_slice(&chunk),
                 Some(Err(error)) => {
-                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, error));
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        error,
+                    ));
                 }
                 None => state.finished = true,
             }
             if state.buffer.len() > 4 * 1024 * 1024 && !state.buffer.contains(&b'\n') {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Responses SSE line exceeds 4 MiB"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Responses SSE line exceeds 4 MiB",
+                ));
             }
         }
     });
@@ -612,7 +772,6 @@ pub fn response_to_event_stream(response: reqwest::Response) -> reqwest::Respons
         .into()
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,9 +784,24 @@ mod tests {
         assert!(create_response_enabled(&serde_json::json!({
             "features": {CREATE_RESPONSE_FEATURE_KEY: "create_response"}
         })));
+        assert!(create_response_enabled(&serde_json::json!({
+            "features": {CREATE_RESPONSE_AUXILIARY_FEATURE_KEY: "create_response"}
+        })));
         assert!(!create_response_enabled(&serde_json::json!({
             "features": {CREATE_RESPONSE_FEATURE_KEY: "generate_assistant_response"}
         })));
+    }
+
+    #[test]
+    fn feature_configuration_matches_the_captured_post_contract() {
+        assert_eq!(
+            feature_configuration_url("runtime.us-east-1.kiro.dev"),
+            "https://runtime.us-east-1.kiro.dev/"
+        );
+        assert_eq!(
+            feature_configuration_body("1.7.54", Some("arn:profile")),
+            r#"{"origin":"AI_EDITOR","version":"1.7.54","profileArn":"arn:profile"}"#
+        );
     }
 
     #[test]
@@ -645,6 +819,7 @@ mod tests {
                     "modelId": "claude-sonnet-5.5",
                     "content": "next",
                     "images": [{"format": "png", "source": {"bytes": "aGVsbG8="}}],
+                    "documents": [{"name": "notes", "format": "md", "source": {"bytes": "aGVsbG8="}}],
                     "userInputMessageContext": {
                         "toolResults": [{"toolUseId": "call-1", "content": [{"text": "contents"}]}],
                         "tools": [{"toolSpecification": {"name": "read", "description": "Read", "inputSchema": {"json": {"type": "object"}}}}]
@@ -674,16 +849,55 @@ mod tests {
         assert_eq!(value["stream"], true);
         assert_eq!(value["reasoning"]["effort"], "high");
         assert_eq!(value["metadata"]["kiro:root_conversation_id"], "root-1");
+        assert_eq!(value["metadata"]["kiro:agent_mode"], "default-v2");
+        assert_eq!(value["metadata"]["kiro:mode_identifier"], "default-v2");
         assert_eq!(value["tools"][0]["parameters"]["type"], "object");
         let input = value["input"].as_array().unwrap();
         assert!(input.iter().any(|item| item["type"] == "function_call"));
-        assert!(input.iter().any(|item| item["type"] == "function_call_output"));
-        assert!(input.iter().any(|item| item["content"].as_array().is_some_and(|content| content.iter().any(|block| block["type"] == "input_image"))));
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call_output")
+        );
+        assert!(input.iter().any(|item| {
+            item["content"]
+                .as_array()
+                .is_some_and(|content| content.iter().any(|block| block["type"] == "input_image"))
+        }));
+        assert!(
+            input.iter().any(
+                |item| item["content"]
+                    .as_array()
+                    .is_some_and(|content| content
+                        .iter()
+                        .any(|block| block["type"] == "input_file"
+                            && block["filename"] == "notes.md"
+                            && block["file_data"] == "data:text/markdown;base64,aGVsbG8="))
+            )
+        );
+
+        let request = decorate_request(
+            reqwest::Client::new()
+                .post("https://runtime.us-east-1.kiro.dev/v1/responses")
+                .body(converted),
+            &ctx,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(request.headers()["x-amzn-codewhisperer-optout"], "false");
+        assert_eq!(request.headers()["x-amzn-kiro-attempt"], "1;max=3");
+        assert_eq!(request.headers()["x-amzn-kiro-fallback"], "0;max=0");
+        assert!(!request.headers().contains_key("x-kiro-attempt"));
+        let user_agent = request.headers()["user-agent"].to_str().unwrap();
+        assert!(user_agent.starts_with("KiroIDE "));
+        assert!(user_agent.contains(" KAS/0.66.172 acp-client/kiro-ide"));
     }
 
     #[test]
     fn responses_errors_keep_existing_retry_reasons() {
-        let normalized = normalize_error_body(r#"{"error":{"message":"slow down","type":"too_many_requests","code":"rate_limit_exceeded"}}"#);
+        let normalized = normalize_error_body(
+            r#"{"error":{"message":"slow down","type":"too_many_requests","code":"rate_limit_exceeded"}}"#,
+        );
         let value: Value = serde_json::from_str(&normalized).unwrap();
         assert_eq!(value["reason"], "USER_REQUEST_RATE_EXCEEDED");
         assert_eq!(value["message"], "slow down");
@@ -699,7 +913,10 @@ mod tests {
             serde_json::json!({"type": "response.function_call_arguments.done", "call_id": "call-1"}),
             serde_json::json!({"type": "response.completed", "response": {"usage": {"input_tokens": 10, "output_tokens": 2, "kiro:context_usage_percentage": 3.5, "kiro:credits": {"value": 0.1, "unit": "credit", "unit_plural": "credits"}}}}),
         ];
-        let payload = events.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        let payload = events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
         let midpoint = payload.len() / 2;
         let chunks = [
             Bytes::from(payload.as_bytes()[..midpoint].to_vec()),
@@ -724,7 +941,13 @@ mod tests {
         }
         assert!(event_types.contains(&"assistantResponseEvent".to_string()));
         assert!(event_types.contains(&"reasoningContentEvent".to_string()));
-        assert_eq!(event_types.iter().filter(|event| *event == "toolUseEvent").count(), 3);
+        assert_eq!(
+            event_types
+                .iter()
+                .filter(|event| *event == "toolUseEvent")
+                .count(),
+            3
+        );
         assert!(event_types.contains(&"contextUsageEvent".to_string()));
         assert!(event_types.contains(&"meteringEvent".to_string()));
         assert_eq!(metadata.unwrap()["stopReason"], "END_TURN");
@@ -738,9 +961,13 @@ mod tests {
             serde_json::json!({"type": "response.refusal.done", "refusal": text}),
             serde_json::json!({"type": "response.completed", "response": {}})
         );
-        let source = http::Response::new(reqwest::Body::wrap_stream(futures::stream::iter([
-            Ok::<Bytes, std::io::Error>(Bytes::from(payload)),
-        ])));
+        let source =
+            http::Response::new(reqwest::Body::wrap_stream(futures::stream::iter([Ok::<
+                Bytes,
+                std::io::Error,
+            >(
+                Bytes::from(payload),
+            )])));
         let source: reqwest::Response = source.into();
         let bytes = response_to_event_stream(source).bytes().await.unwrap();
         let mut remaining = bytes.as_ref();

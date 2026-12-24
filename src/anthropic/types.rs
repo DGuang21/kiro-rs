@@ -1,7 +1,6 @@
 //! Anthropic API 类型定义
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 // === 错误响应 ===
 
@@ -296,11 +295,9 @@ pub struct Tool {
     pub description: String,
     /// 输入参数 schema（普通工具必需，WebSearch 工具无此字段）
     ///
-    /// 使用 `BTreeMap` 而非 `HashMap`：key 按字典序稳定迭代，保证序列化
-    /// 输出可复现。这对 prompt cache 至关重要——tool 签名参与缓存前缀
-    /// 指纹，若顶层 key 顺序抖动会导致后续 system/messages 断点连锁失效。
+    /// 使用 `serde_json::Map` 保留客户端与官方工具定义的字段顺序。
     #[serde(default)]
-    pub input_schema: BTreeMap<String, serde_json::Value>,
+    pub input_schema: serde_json::Map<String, serde_json::Value>,
     /// 最大使用次数（仅 WebSearch 工具）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<i32>,
@@ -429,7 +426,10 @@ mod tests {
 
     #[test]
     fn output_config_effort_parsing_is_unchanged() {
-        assert_eq!(output_config(serde_json::json!({"effort": "max"})).effort, "max");
+        assert_eq!(
+            output_config(serde_json::json!({"effort": "max"})).effort,
+            "max"
+        );
         assert_eq!(output_config(serde_json::json!({})).effort, "high");
         let effort_only = output_config(serde_json::json!({"effort": "low"}));
         assert!(effort_only.format.is_none());
@@ -438,7 +438,8 @@ mod tests {
 
     #[test]
     fn output_config_parses_json_schema_format() {
-        let schema = serde_json::json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"ok": {"type": "boolean"}}});
         let config = output_config(serde_json::json!({
             "effort": "low",
             "format": {"type": "json_schema", "schema": schema}

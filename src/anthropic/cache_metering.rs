@@ -1720,6 +1720,23 @@ fn without_cache_control(value: &serde_json::Value) -> serde_json::Value {
     value
 }
 
+fn canonical_signature_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut entries = object
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_signature_value(value)))
+                .collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            serde_json::Value::Object(entries.into_iter().collect())
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_signature_value).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 fn prompt_block_signature(
     section: &str,
     role: Option<&str>,
@@ -1728,7 +1745,7 @@ fn prompt_block_signature(
     serde_json::to_vec(&serde_json::json!({
         "section": section,
         "role": role,
-        "content": content,
+        "content": canonical_signature_value(content),
     }))
     .unwrap_or_default()
 }
@@ -3252,7 +3269,7 @@ mod tests {
         // 构造代表性的真实 tools
         let mut tools = Vec::new();
         for name in ["fs_read", "fs_write", "execute_bash", "grep_search"] {
-            let mut schema = std::collections::BTreeMap::new();
+            let mut schema = serde_json::Map::new();
             schema.insert("type".to_string(), serde_json::json!("object"));
             schema.insert(
                 "properties".to_string(),
@@ -3606,7 +3623,10 @@ mod tests {
         // 同一会话：首轮写入，次轮命中
         let a1 = compute_cache_usage_sync(&cache, &make_req("conversation-a"), 0);
         assert_eq!(a1.cache_read, 0);
-        assert!(a1.cache_covered_est > 0, "主 Key 无 session 时应按派生会话 id 模拟缓存");
+        assert!(
+            a1.cache_covered_est > 0,
+            "主 Key 无 session 时应按派生会话 id 模拟缓存"
+        );
         let a2 = compute_cache_usage_sync(&cache, &make_req("conversation-a"), 0);
         assert!(a2.cache_read > 0, "同一派生会话的第二个请求应命中");
 
@@ -3620,7 +3640,7 @@ mod tests {
     fn tool_signature_stable_across_insert_order() {
         use super::super::types::Tool;
         let build_tool = |insert_required_first: bool| {
-            let mut schema = std::collections::BTreeMap::new();
+            let mut schema = serde_json::Map::new();
             if insert_required_first {
                 schema.insert("required".to_string(), serde_json::json!([]));
                 schema.insert("properties".to_string(), serde_json::json!({}));
@@ -4552,14 +4572,23 @@ mod tests {
         assert_eq!(compute_cache_usage(&cache, &round1, 0).await.cache_read, 0);
         // 第二轮：同一条消息变成纯字符串，断点挪到新的最后一条 user
         let round2 = make(vec![
-            Message { role: "user".to_string(), content: serde_json::Value::String(first.clone()) },
-            Message { role: "assistant".to_string(), content: serde_json::Value::String("ok".to_string()) },
+            Message {
+                role: "user".to_string(),
+                content: serde_json::Value::String(first.clone()),
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: serde_json::Value::String("ok".to_string()),
+            },
             Message {
                 role: "user".to_string(),
                 content: serde_json::json!([{"type": "text", "text": "next", "cache_control": {"type": "ephemeral"}}]),
             },
         ]);
-        assert!(compute_cache_usage(&cache, &round2, 0).await.cache_read > 0, "字符串写法应命中块数组写入的前缀");
+        assert!(
+            compute_cache_usage(&cache, &round2, 0).await.cache_read > 0,
+            "字符串写法应命中块数组写入的前缀"
+        );
     }
 
     #[tokio::test]
