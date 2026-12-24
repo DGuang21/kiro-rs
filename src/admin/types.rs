@@ -443,6 +443,9 @@ pub struct BatchImportRequest {
     /// `false`：仅 add 落库（"直接导入"），不取余额、不回滚。
     #[serde(default = "default_batch_verify")]
     pub verify: bool,
+    /// 是否在本批次内按输入顺序交替分配 CLI / IDE 端点，用于协议 AB 测试。
+    #[serde(default)]
+    pub split_endpoints: bool,
 }
 
 fn deserialize_batch_credentials<'de, D>(

@@ -205,24 +205,33 @@ async fn refresh_social_token(
 
     let refresh_url = format!("https://prod.{}.auth.desktop.kiro.dev/refreshToken", region);
     let refresh_domain = format!("prod.{}.auth.desktop.kiro.dev", region);
-    let cli_version = &config.cli_version;
+    let product_user_agent = if uses_ide_protocol(credentials, config) {
+        format!(
+            "KiroIDE-{}-{}",
+            crate::kiro::kiro_version::effective(&config.kiro_version),
+            machine_id::generate_from_credentials(credentials, config)
+        )
+    } else {
+        format!("KiroCLI/{}", config.cli_version)
+    };
 
     let client = build_client(proxy, 60, config.tls_backend)?;
     let body = RefreshRequest {
         refresh_token: refresh_token.to_string(),
     };
 
-    let response = client
+    let body = serde_json::to_string(&body)?;
+    let request = client
         .post(&refresh_url)
         .header("Accept", "application/json, text/plain, */*")
         .header("Content-Type", "application/json")
-        .header("User-Agent", format!("KiroCLI/{cli_version}"))
+        .header("User-Agent", product_user_agent)
+        .header("Content-Length", body.len())
         .header("Accept-Encoding", "gzip, compress, deflate, br")
         .header("host", &refresh_domain)
         .header("Connection", "close")
-        .json(&body)
-        .send()
-        .await?;
+        .body(body);
+    let response = send_protocol_request(request, credentials, config, proxy).await?;
 
     let status = response.status();
     let rate_limit_error =
@@ -255,7 +264,7 @@ async fn refresh_social_token(
         bail!("{}: {} {}", error_msg, status, body_text);
     }
 
-    let data: RefreshResponse = response.json().await?;
+    let data: RefreshResponse = upstream_json(response).await?;
 
     let mut new_credentials = credentials.clone();
     new_credentials.access_token = Some(data.access_token);
@@ -297,9 +306,23 @@ async fn refresh_idc_token(
     // 优先级：凭据.auth_region > 凭据.region > config.auth_region > config.region
     let region = credentials.effective_auth_region(config);
     let refresh_url = format!("https://oidc.{}.amazonaws.com/token", region);
-    let x_amz_user_agent =
-        crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, "ssooidc", "1.100.0");
-    let user_agent = crate::kiro::endpoint::cli::cli_user_agent(config, "ssooidc", "1.100.0");
+    let ide = uses_ide_protocol(credentials, config);
+    let (x_amz_user_agent, user_agent, max_attempts) = if ide {
+        (
+            "aws-sdk-js/3.980.0 KiroIDE".to_string(),
+            format!(
+                "aws-sdk-js/3.980.0 ua/2.1 os/{} lang/js md/nodejs#{} api/sso-oidc#3.980.0 m/E KiroIDE",
+                ide_os_version(config), config.node_version
+            ),
+            4,
+        )
+    } else {
+        (
+            crate::kiro::endpoint::cli::cli_x_amz_user_agent(config, "ssooidc", "1.100.0"),
+            crate::kiro::endpoint::cli::cli_user_agent(config, "ssooidc", "1.100.0"),
+            3,
+        )
+    };
 
     let client = build_client(proxy, 60, config.tls_backend)?;
     let body = IdcRefreshRequest {
@@ -309,18 +332,19 @@ async fn refresh_idc_token(
         grant_type: "refresh_token".to_string(),
     };
 
-    let response = client
+    let body = serde_json::to_string(&body)?;
+    let request = client
         .post(&refresh_url)
         .header("content-type", "application/json")
+        .header("content-length", body.len())
         .header("x-amz-user-agent", x_amz_user_agent)
         .header("user-agent", &user_agent)
         .header("host", format!("oidc.{}.amazonaws.com", region))
         .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
-        .header("amz-sdk-request", "attempt=1; max=3")
+        .header("amz-sdk-request", format!("attempt=1; max={max_attempts}"))
         .header("Connection", "close")
-        .json(&body)
-        .send()
-        .await?;
+        .body(body);
+    let response = send_protocol_request(request, credentials, config, proxy).await?;
 
     let status = response.status();
     let rate_limit_error =
@@ -353,7 +377,7 @@ async fn refresh_idc_token(
         bail!("{}: {} {}", error_msg, status, body_text);
     }
 
-    let data: IdcRefreshResponse = response.json().await?;
+    let data: IdcRefreshResponse = upstream_json(response).await?;
 
     let mut new_credentials = credentials.clone();
     new_credentials.access_token = Some(data.access_token);
@@ -517,6 +541,142 @@ fn profile_arn_query(profile_arn: Option<&str>) -> String {
     }
 }
 
+pub(crate) async fn upstream_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> anyhow::Result<T> {
+    let encoding = response
+        .headers()
+        .get("content-encoding")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|value| !value.is_empty() && value != "identity");
+    let bytes = response.bytes().await?;
+    let Some(encoding) = encoding else {
+        return Ok(serde_json::from_slice(&bytes)?);
+    };
+    let mut output = Vec::new();
+    match encoding.as_str() {
+        "gzip" => {
+            let mut decoder = flate2::read::GzDecoder::new(bytes.as_ref());
+            std::io::Read::read_to_end(&mut decoder, &mut output)?;
+        }
+        "deflate" => {
+            let mut decoder = flate2::read::ZlibDecoder::new(bytes.as_ref());
+            std::io::Read::read_to_end(&mut decoder, &mut output)?;
+        }
+        "br" => {
+            let mut decoder = brotli::Decompressor::new(bytes.as_ref(), 4096);
+            std::io::Read::read_to_end(&mut decoder, &mut output)?;
+        }
+        _ => anyhow::bail!("上游 Content-Encoding 不受支持: {encoding}"),
+    }
+    Ok(serde_json::from_slice(&output)?)
+}
+
+pub(crate) fn ide_os_version(config: &Config) -> &str {
+    if config.system_version == "macos" {
+        "darwin#27.3.0"
+    } else {
+        &config.system_version
+    }
+}
+
+fn uses_ide_protocol(credentials: &KiroCredentials, config: &Config) -> bool {
+    credentials
+        .metadata
+        .extra
+        .get("upstreamEndpoint")
+        .and_then(serde_json::Value::as_str)
+        .or(credentials.endpoint.as_deref())
+        .unwrap_or(&config.default_endpoint)
+        == "ide"
+}
+
+async fn send_protocol_request(
+    request: reqwest::RequestBuilder,
+    credentials: &KiroCredentials,
+    config: &Config,
+    proxy: Option<&ProxyConfig>,
+) -> anyhow::Result<reqwest::Response> {
+    if !uses_ide_protocol(credentials, config) {
+        return Ok(request.send().await?);
+    }
+    let mut request = request.build()?;
+    *request.timeout_mut() = Some(std::time::Duration::from_secs(60));
+    crate::kiro::boring_transport::execute(
+        request,
+        proxy,
+        std::time::Duration::from_secs(config.upstream_connect_timeout_secs.max(1)),
+        std::time::Duration::from_secs(config.upstream_read_timeout_secs.max(1)),
+    )
+    .await
+}
+
+fn ide_management_request(
+    client: &reqwest::Client,
+    credentials: &KiroCredentials,
+    config: &Config,
+    token: &str,
+    host: &str,
+    url: String,
+    target: &str,
+    body: serde_json::Value,
+) -> reqwest::RequestBuilder {
+    let api = if target.starts_with("KiroControlPlaneBearerService.") {
+        "kirocontrolplanebearer"
+    } else {
+        "codewhispererruntime"
+    };
+    let version = crate::kiro::kiro_version::effective(&config.kiro_version);
+    let machine_id = machine_id::generate_from_credentials(credentials, config);
+    let agent = format!(
+        "KiroIDE-{version}-{machine_id}-KAS/{} acp-client/kiro-ide",
+        crate::kiro::response_api::KIRO_AGENT_VERSION
+    );
+    let body = body.to_string();
+    let mut request = client
+        .post(url)
+        .header("content-type", "application/x-amz-json-1.0")
+        .header("x-amz-target", target)
+        .header("content-length", body.len())
+        .header("x-amz-user-agent", format!("aws-sdk-js/1.0.0 {agent}"))
+        .header(
+            "user-agent",
+            format!(
+                "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/{api}#1.0.0 m/N,E {agent}",
+                ide_os_version(config), config.node_version
+            ),
+        );
+    if let Some(token_type) = credentials.ide_token_type_header() {
+        request = request.header("tokentype", token_type);
+    }
+    request
+        .header("host", host)
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("amz-sdk-request", "attempt=1; max=3")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("connection", "close")
+        .body(body)
+}
+
+fn management_request(
+    client: &reqwest::Client,
+    credentials: &KiroCredentials,
+    config: &Config,
+    token: &str,
+    host: &str,
+    url: String,
+    target: &str,
+    body: serde_json::Value,
+) -> reqwest::RequestBuilder {
+    if uses_ide_protocol(credentials, config) {
+        ide_management_request(client, credentials, config, token, host, url, target, body)
+    } else {
+        cli_management_request(client, credentials, config, token, host, url, target, body)
+    }
+}
+
 fn cli_management_request(
     client: &reqwest::Client,
     credentials: &KiroCredentials,
@@ -605,12 +765,70 @@ fn should_retry_usage_api_without_profile_arn(
             && (body.contains("Improperly formed request") || body.contains("Invalid profileArn")))
 }
 
+fn usage_api_attempts_for_protocol(
+    credentials: &KiroCredentials,
+    candidates: &[&'static str],
+    config: &Config,
+) -> Vec<(&'static str, Option<String>)> {
+    if !uses_ide_protocol(credentials, config) {
+        return usage_api_attempts(credentials, candidates)
+            .into_iter()
+            .map(|(region, arn)| (region, arn.map(str::to_string)))
+            .collect();
+    }
+    candidates
+        .iter()
+        .map(|region| (*region, credentials.streaming_profile_arn()))
+        .collect()
+}
+
+fn ide_usage_limits_url(host: &str, profile_arn: Option<&str>) -> String {
+    let profile = profile_arn
+        .map(|arn| format!("&profileArn={}", urlencoding::encode(arn)))
+        .unwrap_or_default();
+    format!(
+        "https://{host}/getUsageLimits?origin=AI_EDITOR{profile}&resourceType=AGENTIC_REQUEST"
+    )
+}
+
+fn ide_usage_limits_request(
+    client: &reqwest::Client,
+    credentials: &KiroCredentials,
+    config: &Config,
+    token: &str,
+    host: &str,
+    url: String,
+) -> reqwest::RequestBuilder {
+    let version = crate::kiro::kiro_version::effective(&config.kiro_version);
+    let machine_id = machine_id::generate_from_credentials(credentials, config);
+    let agent = format!("KiroIDE-{version}-{machine_id}");
+    let mut request = client
+        .get(url)
+        .header("x-amz-user-agent", format!("aws-sdk-js/1.0.0 {agent}"))
+        .header(
+            "user-agent",
+            format!(
+                "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererruntime#1.0.0 m/N,E {agent}",
+                ide_os_version(config), config.node_version
+            ),
+        );
+    if let Some(token_type) = credentials.ide_token_type_header() {
+        request = request.header("tokentype", token_type);
+    }
+    request
+        .header("host", host)
+        .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
+        .header("amz-sdk-request", "attempt=1; max=3")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("connection", "close")
+}
+
 fn usage_limits_url(host: &str, profile_arn: Option<&str>) -> String {
     let profile = profile_arn
         .map(|arn| format!("profileArn={}&", urlencoding::encode(arn)))
         .unwrap_or_default();
     format!(
-        "https://{}/?{}origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true",
+        "https://{}/?{}origin=KIRO_CLI&isEmailRequired=false",
         host, profile
     )
 }
@@ -624,8 +842,7 @@ fn usage_limits_body(profile_arn: Option<&str>) -> serde_json::Value {
         );
     }
     body.insert("origin".to_string(), "KIRO_CLI".into());
-    body.insert("resourceType".to_string(), "AGENTIC_REQUEST".into());
-    body.insert("isEmailRequired".to_string(), true.into());
+    body.insert("isEmailRequired".to_string(), false.into());
     serde_json::Value::Object(body)
 }
 
@@ -681,24 +898,35 @@ async fn get_usage_limits_request(
     let candidates = rest_api_region_candidates(sso_region);
     let client = build_client(proxy, 60, config.tls_backend).map_err(|e| (false, e))?;
 
-    let attempts = usage_api_attempts(credentials, &candidates);
+    let attempts = usage_api_attempts_for_protocol(credentials, &candidates, config);
 
     let mut last_error: Option<String> = None;
     for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
         let host = api_domain.management_host(region);
-        let url = usage_limits_url(&host, *profile_arn);
-
-        let request = cli_management_request(
-            &client,
-            credentials,
-            config,
-            token,
-            &host,
-            url,
-            "AmazonCodeWhispererService.GetUsageLimits",
-            usage_limits_body(*profile_arn),
-        );
-        let response = request.send().await.map_err(|e| (false, e.into()))?;
+        let request = if uses_ide_protocol(credentials, config) {
+            ide_usage_limits_request(
+                &client,
+                credentials,
+                config,
+                token,
+                &host,
+                ide_usage_limits_url(&host, profile_arn.as_deref()),
+            )
+        } else {
+            management_request(
+                &client,
+                credentials,
+                config,
+                token,
+                &host,
+                usage_limits_url(&host, profile_arn.as_deref()),
+                "AmazonCodeWhispererService.GetUsageLimits",
+                usage_limits_body(profile_arn.as_deref()),
+            )
+        };
+        let response = send_protocol_request(request, credentials, config, proxy)
+            .await
+            .map_err(|e| (false, e))?;
 
         let status = response.status();
         let rate_limit_error = (status.as_u16() == 429)
@@ -731,7 +959,7 @@ async fn get_usage_limits_request(
             || should_retry_usage_api_without_profile_arn(
                 status.as_u16(),
                 &body_text,
-                *profile_arn,
+                profile_arn.as_deref(),
             );
         if should_try_next && idx + 1 < attempts.len() {
             tracing::debug!(
@@ -783,7 +1011,7 @@ pub(crate) async fn probe_api_key_region(
     let client = build_client(proxy, 60, config.tls_backend)?;
     let host = api_domain.management_host(api_region);
     let url = format!("https://{host}/");
-    let response = cli_management_request(
+    let request = management_request(
         &client,
         credentials,
         config,
@@ -792,9 +1020,8 @@ pub(crate) async fn probe_api_key_region(
         url,
         "AmazonCodeWhispererService.GetProfile",
         serde_json::json!({}),
-    )
-    .send()
-    .await?;
+    );
+    let response = send_protocol_request(request, credentials, config, proxy).await?;
     let status = response.status();
     let rate_limit_error =
         (status.as_u16() == 429).then(|| UpstreamRateLimitError::from_headers(response.headers()));
@@ -837,12 +1064,16 @@ fn next_page_token(
     Ok(Some(token))
 }
 
-fn available_models_request_body(
+fn available_models_request_body_for_protocol(
     profile_arn: Option<&str>,
     next_token: Option<&str>,
+    ide: bool,
 ) -> serde_json::Value {
     let mut body = serde_json::Map::new();
-    body.insert("origin".to_string(), serde_json::json!("KIRO_CLI"));
+    body.insert(
+        "origin".to_string(),
+        serde_json::json!(if ide { "AI_EDITOR" } else { "KIRO_CLI" }),
+    );
     if let Some(next_token) = next_token {
         body.insert("nextToken".to_string(), serde_json::json!(next_token));
     }
@@ -850,6 +1081,14 @@ fn available_models_request_body(
         body.insert("profileArn".to_string(), serde_json::json!(profile_arn));
     }
     serde_json::Value::Object(body)
+}
+
+#[cfg(test)]
+fn available_models_request_body(
+    profile_arn: Option<&str>,
+    next_token: Option<&str>,
+) -> serde_json::Value {
+    available_models_request_body_for_protocol(profile_arn, next_token, false)
 }
 
 fn available_profiles_request_body(next_token: Option<&str>) -> serde_json::Value {
@@ -874,19 +1113,24 @@ pub(crate) async fn get_available_models(
     let candidates = rest_api_region_candidates(sso_region);
     let client = build_client(proxy, 60, config.tls_backend)?;
 
-    let attempts = usage_api_attempts(credentials, &candidates);
+    let attempts = usage_api_attempts_for_protocol(credentials, &candidates, config);
 
     let mut last_error: Option<String> = None;
     'attempts: for (idx, (region, profile_arn)) in attempts.iter().enumerate() {
         let host = api_domain.management_host(region);
-        let url = available_models_url(&host, *profile_arn);
+        let ide = uses_ide_protocol(credentials, config);
+        let url = if ide {
+            format!("https://{host}/")
+        } else {
+            available_models_url(&host, profile_arn.as_deref())
+        };
         let mut models = Vec::new();
         let mut default_model = None;
         let mut seen_tokens = HashSet::new();
         let mut next_token = None;
 
         loop {
-            let request = cli_management_request(
+            let request = management_request(
                 &client,
                 credentials,
                 config,
@@ -894,9 +1138,9 @@ pub(crate) async fn get_available_models(
                 &host,
                 url.clone(),
                 "KiroControlPlaneBearerService.ListAvailableModels",
-                available_models_request_body(*profile_arn, next_token.as_deref()),
+                available_models_request_body_for_protocol(profile_arn.as_deref(), next_token.as_deref(), ide),
             );
-            let response = request.send().await?;
+            let response = send_protocol_request(request, credentials, config, proxy).await?;
 
             let status = response.status();
             let rate_limit_error = (status.as_u16() == 429)
@@ -938,7 +1182,7 @@ pub(crate) async fn get_available_models(
                 || should_retry_usage_api_without_profile_arn(
                     status.as_u16(),
                     &body_text,
-                    *profile_arn,
+                    profile_arn.as_deref(),
                 );
             if should_try_next && idx + 1 < attempts.len() {
                 tracing::debug!(
@@ -1004,7 +1248,7 @@ pub(crate) async fn list_available_profiles(
         let mut next_token = None;
 
         loop {
-            let request = cli_management_request(
+            let request = management_request(
                 &client,
                 credentials,
                 config,
@@ -1014,7 +1258,7 @@ pub(crate) async fn list_available_profiles(
                 "AmazonCodeWhispererService.ListAvailableProfiles",
                 available_profiles_request_body(next_token.as_deref()),
             );
-            let response = request.send().await?;
+            let response = send_protocol_request(request, credentials, config, proxy).await?;
             let status = response.status();
             let rate_limit_error = (status.as_u16() == 429)
                 .then(|| UpstreamRateLimitError::from_headers(response.headers()));
@@ -1121,7 +1365,7 @@ pub(crate) async fn set_user_preference(
             request = request.header("tokentype", token_type);
         }
 
-        let response = request.send().await?;
+        let response = send_protocol_request(request, credentials, config, proxy).await?;
 
         let status = response.status();
         let rate_limit_error = (status.as_u16() == 429)
@@ -8583,7 +8827,7 @@ mod tests {
         assert_eq!(
             usage_limits_url(host, arn),
             format!(
-                "https://q.us-east-1.amazonaws.com/?profileArn={}&origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true",
+                "https://q.us-east-1.amazonaws.com/?profileArn={}&origin=KIRO_CLI&isEmailRequired=false",
                 encoded
             )
         );
@@ -8599,8 +8843,7 @@ mod tests {
             serde_json::json!({
                 "profileArn": arn,
                 "origin": "KIRO_CLI",
-                "resourceType": "AGENTIC_REQUEST",
-                "isEmailRequired": true
+                "isEmailRequired": false
             })
         );
 
@@ -8659,7 +8902,7 @@ mod tests {
             ),
         ];
         for (target, url, body, api, api_version) in cases {
-            let request = cli_management_request(
+            let request = management_request(
                 &client,
                 &credentials,
                 &config,
@@ -8767,7 +9010,7 @@ mod tests {
         );
         assert_eq!(
             usage_limits_url(host, None),
-            "https://q.us-east-1.amazonaws.com/?origin=KIRO_CLI&resourceType=AGENTIC_REQUEST&isEmailRequired=true"
+            "https://q.us-east-1.amazonaws.com/?origin=KIRO_CLI&isEmailRequired=false"
         );
         assert_eq!(
             available_models_url(host, None),

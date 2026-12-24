@@ -479,10 +479,11 @@ mod tests {
                         );
                     }
                     let host = domain.runtime_host(region);
-                    let mcp = endpoint
-                        .decorate_mcp(client.post(endpoint.mcp_url(&ctx)), &ctx)
-                        .build()
-                        .unwrap();
+                    let mut base = client.post(endpoint.mcp_url(&ctx));
+                    if endpoint.name() == "ide" {
+                        base = ide::add_mcp_profile(base, &ctx);
+                    }
+                    let mcp = endpoint.decorate_mcp(base, &ctx).build().unwrap();
                     assert_eq!(mcp.url().host_str(), Some(host.as_str()));
                     assert_eq!(
                         mcp.headers()
@@ -598,10 +599,11 @@ mod tests {
                 has_conversation_history: false,
             };
             for endpoint in endpoints {
-                let mcp = endpoint
-                    .decorate_mcp(client.post(endpoint.mcp_url(&ctx)), &ctx)
-                    .build()
-                    .unwrap();
+                let mut base = client.post(endpoint.mcp_url(&ctx));
+                if endpoint.name() == "ide" {
+                    base = ide::add_mcp_profile(base, &ctx);
+                }
+                let mcp = endpoint.decorate_mcp(base, &ctx).build().unwrap();
                 let header = mcp
                     .headers()
                     .get("x-amzn-kiro-profile-arn")

@@ -26,8 +26,8 @@ pub struct RefreshResponse {
 pub struct IdcRefreshRequest {
     pub client_id: String,
     pub client_secret: String,
-    pub refresh_token: String,
     pub grant_type: String,
+    pub refresh_token: String,
 }
 
 /// IdC Token 刷新响应体 (AWS SSO OIDC)

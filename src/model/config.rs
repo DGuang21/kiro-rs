@@ -139,6 +139,7 @@ pub struct Config {
     #[serde(default = "default_node_version")]
     pub node_version: String,
 
+    /// CLI、认证及管理请求的 TLS 后端；IDE 请求固定使用 BoringSSL。
     #[serde(default = "default_tls_backend")]
     pub tls_backend: TlsBackend,
 
@@ -524,7 +525,7 @@ fn default_region() -> String {
 }
 
 fn default_kiro_version() -> String {
-    "2.3.0".to_string()
+    "1.7.76".to_string()
 }
 
 fn default_cli_version() -> String {
@@ -536,7 +537,7 @@ fn default_system_version() -> String {
 }
 
 fn default_node_version() -> String {
-    "22.22.0".to_string()
+    "24.22.3".to_string()
 }
 
 fn default_count_tokens_auth_type() -> String {
@@ -809,6 +810,8 @@ impl Config {
             .get("balanceRefreshIntervalSecs")
             .and_then(serde_json::Value::as_u64)
             == Some(300);
+        let migrate_legacy_node = raw.get("nodeVersion").and_then(|value| value.as_str()) == Some("22.22.0");
+        let migrate_legacy_kiro = raw.get("kiroVersion").and_then(|value| value.as_str()) == Some("2.3.0");
         let mut config: Config = serde_json::from_value(raw)?;
         config.config_path = Some(path.to_path_buf());
         if migrate_legacy_endpoint {
@@ -817,6 +820,15 @@ impl Config {
         }
         if migrate_legacy_balance_refresh {
             config.balance_refresh_interval_secs = Some(0);
+            config.save()?;
+        }
+        if migrate_legacy_node {
+            config.node_version = default_node_version();
+        }
+        if migrate_legacy_kiro {
+            config.kiro_version = default_kiro_version();
+        }
+        if migrate_legacy_node || migrate_legacy_kiro {
             config.save()?;
         }
 

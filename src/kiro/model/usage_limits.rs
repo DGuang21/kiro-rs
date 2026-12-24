@@ -24,7 +24,7 @@ pub struct UsageLimitsResponse {
     #[serde(default)]
     pub overage_configuration: Option<OverageConfiguration>,
 
-    /// 用户信息（请求带 isEmailRequired=true 时上游返回）
+    /// 用户信息（由 isEmailRequired 控制是否返回）
     #[serde(default)]
     pub user_info: Option<UserInfo>,
 }

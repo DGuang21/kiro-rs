@@ -10,10 +10,11 @@ use super::endpoint::RequestContext;
 
 pub const CREATE_RESPONSE_FEATURE_KEY: &str =
     "8242f5d7e306898aef7ec21ccbe97fd8e9150efbe8f093b12c8dc8b7d46fb604";
+#[cfg(test)]
 pub const CREATE_RESPONSE_AUXILIARY_FEATURE_KEY: &str =
     "d569f7177d4ed245e41336ec6eb9bdd58d6fb56e4c4701f71ea809c9b8ffaa8e";
 
-pub const KIRO_AGENT_VERSION: &str = "0.66.172";
+pub const KIRO_AGENT_VERSION: &str = "0.66.182";
 
 pub fn feature_configuration_url(host: &str) -> String {
     format!("https://{host}/")
@@ -36,10 +37,7 @@ pub fn response_user_agent(version: &str, machine_id: &str) -> String {
 pub fn create_response_enabled(value: &Value) -> bool {
     match value {
         Value::Object(object) => object.iter().any(|(key, value)| {
-            (matches!(
-                key.as_str(),
-                CREATE_RESPONSE_FEATURE_KEY | CREATE_RESPONSE_AUXILIARY_FEATURE_KEY
-            ) && value
+            (key.as_str() == CREATE_RESPONSE_FEATURE_KEY && value
                 .as_str()
                 .is_some_and(|value| value == "create_response"))
                 || create_response_enabled(value)
@@ -289,7 +287,6 @@ pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<S
             metadata.insert("kiro:agent_task_type".into(), Value::String(mode.into()));
         }
     }
-    let conversation_id = state.get("conversationId").and_then(Value::as_str);
     for (source, target) in [
         ("conversationId", "kiro:conversation_id"),
         ("rootConversationId", "kiro:root_conversation_id"),
@@ -298,11 +295,7 @@ pub fn convert_request(body: &str, ctx: &RequestContext<'_>) -> anyhow::Result<S
         let id = if source == "agentContinuationId" && !ctx.invocation_id.is_empty() {
             Some(ctx.invocation_id)
         } else {
-            state.get(source).and_then(Value::as_str).or_else(|| {
-                (source == "rootConversationId")
-                    .then_some(conversation_id)
-                    .flatten()
-            })
+            state.get(source).and_then(Value::as_str)
         };
         if let Some(id) = id {
             metadata.insert(target.into(), Value::String(id.into()));
@@ -324,29 +317,24 @@ pub fn decorate_request(
     let version = super::kiro_version::effective(&ctx.config.kiro_version);
     let mut request = request
         .header("x-amzn-kiro-origin", "AI_EDITOR")
-        .header("x-amzn-codewhisperer-optout", "false")
-        .header("Authorization", format!("Bearer {}", ctx.token));
+        .header("x-amzn-codewhisperer-optout", "false");
     if let Some(arn) = ctx.credentials.streaming_profile_arn() {
         request = request.header("x-amzn-kiro-profile", arn);
     }
-    request = request
-        .header("user-agent", response_user_agent(&version, ctx.machine_id))
-        .header(
-            "x-amzn-kiro-attempt",
-            format!(
-                "{};max={}",
-                ctx.attempt,
-                ctx.max_attempts + ctx.attempt.saturating_sub(1)
-            ),
-        )
-        .header("x-amzn-kiro-fallback", "0;max=0")
-        .header("content-length", ctx.body_len)
-        .header("host", ctx.runtime_host())
-        .header("connection", "close");
+    request = request.header("Authorization", format!("Bearer {}", ctx.token));
     if let Some(token_type) = ctx.credentials.ide_token_type_header() {
         request = request.header("TokenType", token_type);
     }
     request
+        .header("user-agent", response_user_agent(&version, ctx.machine_id))
+        .header(
+            "x-amzn-kiro-attempt",
+            format!("{};max={}", ctx.attempt, ctx.max_attempts),
+        )
+        .header("x-amzn-kiro-fallback", "0;max=0")
+        .header("content-length", ctx.body_len)
+        .header("host", ctx.runtime_host())
+        .header("connection", "close")
 }
 
 pub fn normalize_error_body(body: &str) -> String {
@@ -796,7 +784,7 @@ mod tests {
         assert!(create_response_enabled(&serde_json::json!({
             "features": {CREATE_RESPONSE_FEATURE_KEY: "create_response"}
         })));
-        assert!(create_response_enabled(&serde_json::json!({
+        assert!(!create_response_enabled(&serde_json::json!({
             "features": {CREATE_RESPONSE_AUXILIARY_FEATURE_KEY: "create_response"}
         })));
         assert!(!create_response_enabled(&serde_json::json!({
@@ -868,7 +856,7 @@ mod tests {
         without_root["conversationState"].as_object_mut().unwrap().remove("rootConversationId");
         let converted_without_root = convert_request(&without_root.to_string(), &ctx).unwrap();
         let without_root_value: Value = serde_json::from_str(&converted_without_root).unwrap();
-        assert_eq!(without_root_value["metadata"]["kiro:root_conversation_id"], "conversation-1");
+        assert!(without_root_value["metadata"].get("kiro:root_conversation_id").is_none());
         assert_eq!(value["tools"][0]["parameters"]["type"], "object");
         let input = value["input"].as_array().unwrap();
         assert!(input.iter().any(|item| item["type"] == "function_call"));
@@ -910,7 +898,16 @@ mod tests {
         assert!(!request.headers().contains_key("x-kiro-attempt"));
         let user_agent = request.headers()["user-agent"].to_str().unwrap();
         assert!(user_agent.starts_with("KiroIDE "));
-        assert!(user_agent.contains(" KAS/0.66.172 acp-client/kiro-ide"));
+        assert!(user_agent.contains(" KAS/0.66.182 acp-client/kiro-ide"));
+
+        let retry_ctx = RequestContext { attempt: 2, ..ctx };
+        let retry = decorate_request(
+            reqwest::Client::new().post("https://runtime.us-east-1.kiro.dev/v1/responses"),
+            &retry_ctx,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(retry.headers()["x-amzn-kiro-attempt"], "2;max=3");
     }
 
     #[test]

@@ -789,7 +789,7 @@ pub struct KiroProvider {
     /// Client 缓存：key = 凭据 ID + effective proxy config，避免跨账号复用连接池。
     /// 带容量上限淘汰，避免账号和代理数量增长导致内存无界增长。
     client_cache: Mutex<ClientCache>,
-    /// TLS 后端配置
+    /// CLI 等非 IDE 请求使用的 TLS 后端配置。
     tls_backend: TlsBackend,
     /// 端点实现注册表（key: endpoint 名称）
     endpoints: HashMap<String, Arc<dyn KiroEndpoint>>,
@@ -1219,12 +1219,36 @@ impl KiroProvider {
         Ok(client)
     }
 
+    async fn execute_ide(
+        &self,
+        request: reqwest::Request,
+        credentials: &KiroCredentials,
+    ) -> anyhow::Result<reqwest::Response> {
+        let global_proxy = self.token_manager.proxy();
+        let effective = credentials.effective_proxy(global_proxy.as_ref());
+        let config = self.token_manager.config();
+        crate::kiro::boring_transport::execute(
+            request,
+            effective.as_ref(),
+            Duration::from_secs(config.upstream_connect_timeout_secs.max(1)),
+            Duration::from_secs(config.upstream_read_timeout_secs.max(1)),
+        )
+        .await
+    }
+
+    fn is_timeout_error(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_timeout)
+            || error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    }
+
     async fn response_api_enabled(
         &self,
         credentials: &KiroCredentials,
         token: &str,
         machine_id: &str,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
         let id = credentials.id.unwrap_or_default();
         let mut hash = <sha2::Sha256 as sha2::Digest>::new();
         sha2::Digest::update(&mut hash, token.as_bytes());
@@ -1242,7 +1266,7 @@ impl KiroProvider {
         {
             let ttl = if feature.enabled { 900 } else { 60 };
             if feature.checked_at.elapsed() < Duration::from_secs(ttl) {
-                return feature.enabled;
+                return Ok(feature.enabled);
             }
         }
 
@@ -1258,7 +1282,7 @@ impl KiroProvider {
         {
             let ttl = if feature.enabled { 900 } else { 60 };
             if feature.checked_at.elapsed() < Duration::from_secs(ttl) {
-                return feature.enabled;
+                return Ok(feature.enabled);
             }
         }
 
@@ -1277,27 +1301,32 @@ impl KiroProvider {
                 "KiroIDE-{version}-{machine_id}-KAS/{} acp-client/kiro-ide",
                 crate::kiro::response_api::KIRO_AGENT_VERSION
             );
+            let body_len = body.len();
             let mut request = client
                 .post(url)
                 .body(body)
                 .header("content-type", "application/x-amz-json-1.0")
                 .header("x-amz-target", "KiroRuntimeService.GetFeatureConfiguration")
-                .header("Authorization", format!("Bearer {token}"))
+                .header("content-length", body_len)
                 .header("x-amz-user-agent", format!("aws-sdk-js/1.0.0 {agent_user_agent}"))
                 .header(
                     "user-agent",
                     format!(
                         "aws-sdk-js/1.0.0 ua/2.1 os/{} lang/js md/nodejs#{} api/kiroruntime#1.0.0 m/N,E {agent_user_agent}",
-                        config.system_version, config.node_version
+                        crate::kiro::token_manager::ide_os_version(config), config.node_version
                     ),
                 )
+                .header("host", &host)
                 .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
                 .header("amz-sdk-request", "attempt=1; max=1")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("connection", "close")
                 .timeout(Duration::from_secs(5));
             if let Some(token_type) = credentials.ide_token_type_header() {
                 request = request.header("TokenType", token_type);
             }
-            let response = request.send().await?;
+            let request = request.build()?;
+            let response = self.execute_ide(request, credentials).await?;
             if !response.status().is_success() {
                 anyhow::bail!("featureConfiguration 返回 {}", response.status());
             }
@@ -1308,8 +1337,19 @@ impl KiroProvider {
         let enabled = match result {
             Ok(enabled) => enabled,
             Err(error) => {
-                tracing::debug!(credential_id = id, error = %error, "Responses 功能配置探测失败，沿用 GenerateAssistantResponse");
-                false
+                let previous = self
+                    .response_api_features
+                    .lock()
+                    .get(&id)
+                    .filter(|feature| feature.cache_key == cache_key)
+                    .map(|feature| feature.enabled);
+                tracing::warn!(
+                    credential_id = id,
+                    error = %error,
+                    last_known_good = previous.is_some(),
+                    "Responses 功能配置探测失败，使用上次有效配置或默认协议"
+                );
+                previous.unwrap_or(false)
             }
         };
         self.response_api_features.lock().insert(
@@ -1320,7 +1360,7 @@ impl KiroProvider {
                 checked_at: Instant::now(),
             },
         );
-        enabled
+        Ok(enabled)
     }
 
     /// 根据凭据选择 endpoint 实现
@@ -1670,11 +1710,12 @@ impl KiroProvider {
                     return Err(e);
                 }
             };
-            let base = client
-                .post(&url)
-                .body(body)
-                .header("content-type", endpoint.content_type());
-            let request = endpoint.decorate_mcp(base, &rctx);
+            let mut base = client.post(&url).body(body);
+            if endpoint_name == "ide" {
+                base = crate::kiro::endpoint::ide::add_mcp_profile(base, &rctx);
+            }
+            let base = base.header("content-type", endpoint.content_type());
+            let request = endpoint.decorate_mcp(base, &rctx).build();
 
             let cost_meter = if let Some(store) = &self.cost_store {
                 Some(
@@ -1692,7 +1733,21 @@ impl KiroProvider {
             } else {
                 None
             };
-            let response = request.send().await;
+            let response = match request {
+                Ok(mut request) => {
+                    if endpoint_name == "ide" && rctx.config.upstream_total_timeout_secs > 0 {
+                        *request.timeout_mut() = Some(Duration::from_secs(
+                            rctx.config.upstream_total_timeout_secs,
+                        ));
+                    }
+                    if endpoint_name == "ide" {
+                        self.execute_ide(request, &ctx.credentials).await
+                    } else {
+                        client.execute(request).await.map_err(anyhow::Error::from)
+                    }
+                }
+                Err(error) => Err(error.into()),
+            };
             if let Some(meter) = cost_meter {
                 meter.finish("metering_unavailable").await;
             }
@@ -1726,7 +1781,7 @@ impl KiroProvider {
                         self.token_manager
                             .report_failure_for_request(ctx.id, None, group);
                     }
-                    last_error = Some(e.into());
+                    last_error = Some(e);
                     let exhausted_current = Self::note_credential_attempt(
                         &mut attempts_per_credential,
                         &mut exhausted,
@@ -2274,7 +2329,7 @@ impl KiroProvider {
             let use_response_api = endpoint_name == "ide"
                 && self
                     .response_api_enabled(&ctx.credentials, &ctx.token, &machine_id)
-                    .await;
+                    .await?;
             let response_request = if use_response_api {
                 match crate::kiro::response_api::convert_request(&upstream_body, &rctx) {
                     Ok(body) => Some((
@@ -2324,9 +2379,14 @@ impl KiroProvider {
             };
 
             // 打印实际发送的请求头（RUST_LOG=debug 时输出，便于排查问题）
-            let request = request
+            let mut request = request
                 .build()
                 .map_err(|e| anyhow::anyhow!("构建请求失败: {}", e))?;
+            if endpoint_name == "ide" && rctx.config.upstream_total_timeout_secs > 0 {
+                *request.timeout_mut() = Some(Duration::from_secs(
+                    rctx.config.upstream_total_timeout_secs,
+                ));
+            }
             if tracing::enabled!(tracing::Level::DEBUG) {
                 let header_names = request
                     .headers()
@@ -2353,7 +2413,12 @@ impl KiroProvider {
             } else {
                 None
             };
-            let response = match client.execute(request).await {
+            let result = if endpoint_name == "ide" {
+                self.execute_ide(request, &ctx.credentials).await
+            } else {
+                client.execute(request).await.map_err(anyhow::Error::from)
+            };
+            let response = match result {
                 Ok(resp) => resp,
                 Err(e) => {
                     if let Some(meter) = cost_meter {
@@ -2375,7 +2440,7 @@ impl KiroProvider {
                         Some(&e.to_string()),
                         attempt_start,
                     );
-                    if e.is_timeout() {
+                    if Self::is_timeout_error(&e) {
                         return Err(UpstreamTimeoutError { source: e }.into());
                     }
                     // A dedicated proxy failure excludes this credential only for this
@@ -2388,7 +2453,7 @@ impl KiroProvider {
                     if has_own_proxy {
                         exhausted.insert(ctx.id);
                     }
-                    last_error = Some(e.into());
+                    last_error = Some(e);
                     let exhausted_current = Self::note_credential_attempt(
                         &mut attempts_per_credential,
                         &mut exhausted,
@@ -2469,7 +2534,7 @@ impl KiroProvider {
                         attempt_start,
                     );
                     if error.is_timeout() {
-                        return Err(UpstreamTimeoutError { source: error }.into());
+                        return Err(UpstreamTimeoutError { source: error.into() }.into());
                     }
                     return Err(error.into());
                 }

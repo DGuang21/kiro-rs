@@ -373,7 +373,7 @@ Admin API 鉴权同样支持：
 | `defaultEndpoint` | `cli` | 凭据未指定 endpoint 时使用的端点；旧配置缺失该字段或设为 `ide` 时自动迁移为 `cli` |
 | `cliVersion` | `3.13.0` | CLI endpoint 的 `appVersion`，与 IDE 版本独立配置 |
 | `apiDomain` | `amazonaws` | 对话 / MCP 上游域名：`amazonaws` → `q.{region}.amazonaws.com`，`kiro` → `runtime.{region}.kiro.dev`。见[上游域名](#api-domain) |
-| `tlsBackend` | `rustls` | `rustls` 或 `native-tls` |
+| `tlsBackend` | `rustls` | CLI、认证及管理请求使用 `rustls` 或 `native-tls`；IDE 请求固定使用 BoringSSL，以匹配官方 IDE 的 TLS 指纹 |
 | `proxyUrl` | 无 | 全局代理，支持 `http://`、`https://`、`socks5://` |
 | `proxyUsername` / `proxyPassword` | 无 | 全局代理认证 |
 | `proxyAutoRotateEnabled` | `true` | 是否自动检测凭据在用代理，并在代理不可用时轮换受影响的凭据 |
@@ -1037,7 +1037,7 @@ credential.proxyUrl -> config.proxyUrl -> direct
 手动修改某个凭据的代理会清除自动轮换标记，此后自动轮换不再回收改写该凭据，直到它的
 代理再次被判定不可用。
 
-如果 `rustls` 环境下代理或证书行为异常，可以在 `config.json` 中切到：
+如果 CLI、认证或管理请求在 `rustls` 环境下出现代理或证书行为异常，可以在 `config.json` 中切到：
 
 ```json
 {

@@ -31,16 +31,16 @@ impl IdeEndpoint {
 
     fn x_amz_user_agent(&self, ctx: &RequestContext<'_>) -> String {
         format!(
-            "aws-sdk-js/1.0.34 KiroIDE-{}-{}",
+            "aws-sdk-js/1.0.39 KiroIDE-{}-{}",
             kiro_version::effective(&ctx.config.kiro_version),
             ctx.machine_id
         )
     }
 
-    fn user_agent(&self, ctx: &RequestContext<'_>) -> String {
+    fn user_agent(&self, ctx: &RequestContext<'_>, metrics: &str) -> String {
         format!(
-            "aws-sdk-js/1.0.34 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererstreaming#1.0.34 m/E KiroIDE-{}-{}",
-            ctx.config.system_version,
+            "aws-sdk-js/1.0.39 ua/2.1 os/{} lang/js md/nodejs#{} api/codewhispererstreaming#1.0.39 m/{metrics} KiroIDE-{}-{}",
+            crate::kiro::token_manager::ide_os_version(ctx.config),
             ctx.config.node_version,
             kiro_version::effective(&ctx.config.kiro_version),
             ctx.machine_id
@@ -72,7 +72,7 @@ impl KiroEndpoint for IdeEndpoint {
             .header("x-amzn-codewhisperer-optout", "true")
             .header("x-amzn-kiro-agent-mode", "vibe")
             .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
-            .header("user-agent", self.user_agent(ctx))
+            .header("user-agent", self.user_agent(ctx, "E"))
             .header("host", self.host(ctx))
             .header("amz-sdk-invocation-id", ctx.invocation_id)
             .header("amz-sdk-request", ctx.sdk_request_header())
@@ -85,27 +85,31 @@ impl KiroEndpoint for IdeEndpoint {
     }
 
     fn decorate_mcp(&self, req: RequestBuilder, ctx: &RequestContext<'_>) -> RequestBuilder {
-        let mut req = req
-            .header("x-amz-user-agent", self.x_amz_user_agent(ctx))
-            .header("user-agent", self.user_agent(ctx))
-            .header("host", self.host(ctx))
-            .header("amz-sdk-invocation-id", ctx.invocation_id)
-            .header("amz-sdk-request", ctx.sdk_request_header())
-            .header("Authorization", format!("Bearer {}", ctx.token));
-
-        // 上游 MCP 同样强制要求 profileArn（缺失 → 400 profileArn is required），
-        // 与对话请求一致：BuilderID 占位符账号也要带上占位符
-        if let Some(arn) = ctx.credentials.streaming_profile_arn() {
-            req = req.header("x-amzn-kiro-profile-arn", arn);
-        }
+        let mut req = req.header("content-length", ctx.body_len);
         if let Some(token_type) = ctx.credentials.ide_token_type_header() {
             req = req.header("tokentype", token_type);
         }
-        req
+        req.header("x-amz-user-agent", self.x_amz_user_agent(ctx))
+            .header("user-agent", self.user_agent(ctx, "N"))
+            .header("host", self.host(ctx))
+            .header("amz-sdk-invocation-id", ctx.invocation_id)
+            .header("amz-sdk-request", ctx.sdk_request_header())
+            .header("Authorization", format!("Bearer {}", ctx.token))
+            .header("connection", "close")
     }
 
     fn transform_api_body(&self, body: &str, ctx: &RequestContext<'_>) -> String {
         inject_profile_arn(body, ctx.credentials.streaming_profile_arn().as_deref())
+    }
+}
+
+pub(crate) fn add_mcp_profile(
+    request: RequestBuilder,
+    ctx: &RequestContext<'_>,
+) -> RequestBuilder {
+    match ctx.credentials.streaming_profile_arn() {
+        Some(arn) => request.header("x-amzn-kiro-profile-arn", arn),
+        None => request,
     }
 }
 

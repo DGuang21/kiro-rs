@@ -52,7 +52,7 @@ pub struct UpstreamModelUnavailableError {
 #[error("upstream response deadline exceeded")]
 pub struct UpstreamTimeoutError {
     #[source]
-    pub source: reqwest::Error,
+    pub source: anyhow::Error,
 }
 
 impl UpstreamRateLimitError {

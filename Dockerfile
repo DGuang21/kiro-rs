@@ -9,7 +9,8 @@ RUN pnpm run build
 
 FROM rust:1.92-alpine AS builder
 
-RUN apk add --no-cache musl-dev perl make cmake
+RUN apk add --no-cache build-base perl make cmake clang clang-libs clang21-libclang linux-headers
+ENV LIBCLANG_PATH=/usr/lib/llvm21/lib
 
 WORKDIR /app
 COPY Cargo.toml Cargo.lock* ./
@@ -22,7 +23,7 @@ FROM alpine:3.21
 
 # tzdata：Alpine 默认无时区数据库，装上后 TZ 才能生效（chrono::Local 依赖它）。
 # 默认使用美国西部时区，与当前美国出口部署的客户端时间一致；可用 TZ 覆盖。
-RUN apk add --no-cache ca-certificates tzdata
+RUN apk add --no-cache ca-certificates tzdata libstdc++
 ENV TZ=America/Los_Angeles
 
 WORKDIR /app

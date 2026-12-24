@@ -53,6 +53,13 @@ zip = { version = "2", default-features = false, features = ["deflate"] }  # zip
 rusqlite = { version = "0.32", features = ["bundled"] }  # 请求链路追踪持久化（自带 SQLite 源码）
 redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
 rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
+boring = "5.7.2"
+boring-sys = "5.7.2"
+tokio-boring = "5.7.2"
+hyper = { version = "1", features = ["client", "http1"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", features = ["tokio"] }
+brotli = "9.1.6"
 
 [dev-dependencies]
 # 时间调度测试用虚拟时钟（#[tokio::test(start_paused = true)]）；

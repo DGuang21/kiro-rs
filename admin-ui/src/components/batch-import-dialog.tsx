@@ -10,6 +10,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { useCredentials } from '@/hooks/use-credentials'
 import {
   batchImportCredentials,
@@ -76,6 +77,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
   const [progress, setProgress] = useState({ current: 0, total: 0 })
   const [currentProcessing, setCurrentProcessing] = useState<string>('')
   const [results, setResults] = useState<VerificationResult[]>([])
+  const [splitEndpoints, setSplitEndpoints] = useState(false)
   // 进行中的 AbortController，用于"停止导入"：abort 会让 fetch 流中断，
   // 服务端在下次写回事件时检测到接收端关闭即停止处理剩余凭据。
   const abortRef = useRef<AbortController | null>(null)
@@ -93,6 +95,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
     setProgress({ current: 0, total: 0 })
     setCurrentProcessing('')
     setResults([])
+    setSplitEndpoints(false)
   }
 
   // 按原始下标局部更新单行结果（避免每条全量拷贝之外的额外复杂度）
@@ -302,7 +305,7 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
         const controller = new AbortController()
         abortRef.current = controller
         await batchImportCredentials(
-          { credentials: toImport.map(t => t.req), concurrency: 8, verify },
+          { credentials: toImport.map(t => t.req), concurrency: 8, verify, splitEndpoints },
           (ev: BatchImportItemEvent) => {
             const orig = toImport[ev.index]?.index ?? -1
             if (orig < 0) return
@@ -458,6 +461,14 @@ export function BatchImportDialog({ open, onOpenChange }: BatchImportDialogProps
             <p className="text-xs text-muted-foreground">
               💡 "开始导入并验活"会校验余额、失败自动排除；"直接导入"只落库不验活（更快）。两种模式均支持中途"停止"。
             </p>
+            <label className="flex items-center gap-2 text-sm">
+              <Checkbox
+                checked={splitEndpoints}
+                onCheckedChange={(checked) => setSplitEndpoints(checked === true)}
+                disabled={importing}
+              />
+              导入时自动按 CLI / IDE 交替分流（AB 测试）
+            </label>
           </div>
 
           {(importing || results.length > 0) && (

@@ -280,6 +280,15 @@ pub async fn add_credential(
     }
 }
 
+fn split_import_endpoints(credentials: &mut [AddCredentialRequest], enabled: bool) {
+    if !enabled {
+        return;
+    }
+    for (index, credential) in credentials.iter_mut().enumerate() {
+        credential.endpoint = Some(if index % 2 == 0 { "cli" } else { "ide" }.to_string());
+    }
+}
+
 /// POST /api/admin/credentials/batch-import
 ///
 /// 批量导入凭据。服务端按 `concurrency`（缺省 8，夹取到 [1,16]）有界并发地逐条处理，
@@ -292,6 +301,8 @@ pub async fn batch_import_credentials(
     State(state): State<AdminState>,
     Json(req): Json<BatchImportRequest>,
 ) -> Response {
+    let mut req = req;
+    split_import_endpoints(&mut req.credentials, req.split_endpoints);
     let concurrency = req.concurrency.unwrap_or(8).clamp(1, 16) as usize;
     let total = req.credentials.len();
     let verify = req.verify;
@@ -2284,4 +2295,42 @@ pub async fn delete_group(
         name
     )))
     .into_response()
+}
+
+#[cfg(test)]
+mod batch_import_endpoint_tests {
+    use super::split_import_endpoints;
+    use crate::admin::types::AddCredentialRequest;
+
+    fn credentials(count: usize) -> Vec<AddCredentialRequest> {
+        (0..count)
+            .map(|_| serde_json::from_value(serde_json::json!({})).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn split_alternates_cli_and_ide_and_overrides_explicit_values() {
+        let mut credentials = credentials(4);
+        credentials[0].endpoint = Some("ide".into());
+        credentials[3].endpoint = Some("cli".into());
+
+        split_import_endpoints(&mut credentials, true);
+
+        let endpoints: Vec<_> = credentials
+            .iter()
+            .map(|credential| credential.endpoint.as_deref())
+            .collect();
+        assert_eq!(endpoints, vec![Some("cli"), Some("ide"), Some("cli"), Some("ide")]);
+    }
+
+    #[test]
+    fn split_is_opt_in_and_preserves_existing_endpoint() {
+        let mut credentials = credentials(2);
+        credentials[0].endpoint = Some("ide".into());
+
+        split_import_endpoints(&mut credentials, false);
+
+        assert_eq!(credentials[0].endpoint.as_deref(), Some("ide"));
+        assert_eq!(credentials[1].endpoint, None);
+    }
 }

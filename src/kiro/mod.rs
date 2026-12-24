@@ -1,6 +1,7 @@
 //! Kiro API 客户端模块
 
 pub mod auth;
+pub mod boring_transport;
 pub mod credential_dedup;
 pub mod endpoint;
 pub mod error;
